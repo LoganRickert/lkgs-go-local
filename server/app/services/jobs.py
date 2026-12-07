@@ -350,6 +350,7 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
     from app.services.video import (
         VideoError,
         as_rgb,
+        attach_source_audio,
         clear_parts,
         close_process,
         concat_parts,
@@ -496,7 +497,13 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
         # can still be downloaded until this one is complete.
         staging = folder / "quilt.building.mp4"
         concat_parts(settings, parts, staging)
-        staging.replace(output)
+        mixed = folder / "quilt.audio.mp4"
+        try:
+            attach_source_audio(settings, staging, Path(photo.source_path), start, end, mixed)
+        except VideoError as exc:
+            mixed.unlink(missing_ok=True)
+            raise RuntimeError(str(exc)) from exc
+        mixed.replace(output)
         side = quilt_sidecar(int(layout["columns"]), int(layout["rows"]), float(layout["aspect"]))
         side["movie"] = True
         sidecar = Path(str(output) + ".json")

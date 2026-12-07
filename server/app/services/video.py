@@ -255,6 +255,94 @@ def close_process(process: subprocess.Popen | None, kill: bool = False) -> None:
         process.wait(timeout=5)
 
 
+def audio_stream(settings: Settings, path: Path) -> int | None:
+    """First audio stream ffmpeg can name. Phone files often lead with a stream it cannot decode."""
+
+    completed = subprocess.run(
+        [
+            settings.ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index,codec_name",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        return None
+    for line in completed.stdout.splitlines():
+        index, _, name = line.partition(",")
+        if index.strip().isdigit() and name.strip():
+            return int(index)
+    return None
+
+
+def attach_source_audio(
+    settings: Settings,
+    video: Path,
+    source: Path,
+    start: float,
+    end: float,
+    dest: Path,
+) -> None:
+    """Keep the clip's soundtrack on the quilt. A silent source stays picture only."""
+
+    require_ffmpeg(settings)
+    stream = audio_stream(settings, source)
+    if stream is None:
+        if video.resolve() != dest.resolve():
+            video.replace(dest)
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    completed = subprocess.run(
+        [
+            settings.ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video),
+            "-ss",
+            f"{max(start, 0):.3f}",
+            "-to",
+            f"{end:.3f}",
+            "-i",
+            str(source),
+            "-map",
+            "0:v:0",
+            "-map",
+            f"1:{stream}",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-b:a",
+            "160k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(dest),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0 or not dest.is_file():
+        raise VideoError(completed.stderr.strip() or "ffmpeg could not add the audio")
+    if video.resolve() != dest.resolve():
+        video.unlink(missing_ok=True)
+
+
 def concat_parts(settings: Settings, parts: list[Path], dest: Path) -> None:
     if len(parts) == 1:
         parts[0].replace(dest)

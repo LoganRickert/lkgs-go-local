@@ -103,8 +103,15 @@ def test_a_short_video_becomes_a_quilt_mp4(monkeypatch):
             "lavfi",
             "-i",
             "testsrc=size=64x96:rate=4:duration=0.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=0.5",
+            "-shortest",
             "-pix_fmt",
             "yuv420p",
+            "-c:a",
+            "aac",
             str(source),
         ],
         check=False,
@@ -159,3 +166,23 @@ def test_a_short_video_becomes_a_quilt_mp4(monkeypatch):
     assert len(quilt.content) > 1000
     assert quilt.headers["content-type"].startswith("video/mp4")
     assert quilt.headers["content-disposition"].endswith('.mp4"')
+    quilt_path = Path(app.state.settings.library_dir) / str(photo["id"]) / "quilt.mp4"
+    audio = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+            str(quilt_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert audio.returncode == 0
+    assert "audio" in audio.stdout
