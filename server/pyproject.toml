@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lkgs-local"
+version = "1.0.0"
+description = "Self-hosted library and player for the Looking Glass Go."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Logan Rickert" }]
+dependencies = [
+  "fastapi>=0.165.2",
+  "uvicorn[standard]>=0.55.0",
+  "sqlalchemy>=2.1.10",
+  "python-multipart>=0.0.34",
+  "pillow>=13.0.0",
+  "pillow-heif>=1.1.0",
+  "numpy>=2.4.6",
+  "opencv-python-headless>=5.1.0.95",
+  "pydantic-settings>=2.16.4",
+]
+
+[project.optional-dependencies]
+depth = [
+  "torch>=2.15.0",
+  "transformers>=5.26.0",
+]
+dev = [
+  "pytest>=9.2.0",
+  "httpx>=0.29.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

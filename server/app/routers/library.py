@@ -1,0 +1,484 @@
+"""Photo library, uploads, quilts, and edits."""
+
+import io
+import json
+import shutil
+import zipfile
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel
+from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.deps import get_settings, require_auth
+from app.models import Device, Job, Layer, Photo, PlaylistItem
+from app.serialize import photo_out
+from app.services.fonts import known_font
+from app.services.hashing import sha256_bytes
+from app.services.jobs import enqueue
+from app.services.library_store import normalize_image, photo_dir, refresh_hash, tags_text, write_preview
+
+router = APIRouter(prefix="/api/photos")
+
+
+class LayerIn(BaseModel):
+    kind: str = "rect"
+    text: str = ""
+    color: str = "#000000"
+    opacity: float = 1
+    x: float = 0
+    y: float = 0
+    w: float = 0.3
+    h: float = 0.2
+    font_size: float = 0.08
+    font: str = "dejavu-sans"
+    bold: bool = False
+    italic: bool = False
+    align: str = "left"
+    radius: float = 0
+    rotation: float = 0
+    depth: float = 1
+    blend: bool = False
+    sliced: bool = False
+    enabled: bool = True
+
+
+class PhotoIn(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    tags: list[str] | None = None
+    unique_on_device: bool | None = None
+    fit_mode: str | None = None
+    pan_x: float | None = None
+    pan_y: float | None = None
+    zoom: float | None = None
+    focus: float | None = None
+    brightness: float | None = None
+    contrast: float | None = None
+    saturation: float | None = None
+    warmth: float | None = None
+    tint: float | None = None
+    hue: float | None = None
+    depth_scale: float | None = None
+    output_format: str | None = None
+    layers: list[LayerIn] | None = None
+    playlist_ids: list[int] | None = None
+
+
+class SyncBody(BaseModel):
+    device_id: int
+    sync_display: bool = False
+
+
+@router.get("")
+def list_photos(
+    response: Response,
+    session: Session = Depends(require_auth),
+    sort: str = "newest",
+    tag: str = "",
+    q: str = "",
+    unique: str = "",
+    limit: int = 0,
+    offset: int = 0,
+) -> list[dict]:
+    stmt = select(Photo)
+    if tag:
+        stmt = stmt.where(Photo.tags.ilike(f"%{tag.strip()}%"))
+    if q:
+        like = f"%{q.strip()}%"
+        stmt = stmt.where(or_(Photo.title.ilike(like), Photo.description.ilike(like), Photo.tags.ilike(like)))
+    if unique == "yes":
+        stmt = stmt.where(Photo.unique_on_device.is_(True))
+    elif unique == "no":
+        stmt = stmt.where(Photo.unique_on_device.is_(False))
+    if sort == "title":
+        stmt = stmt.order_by(Photo.title.asc(), Photo.id.asc())
+    elif sort == "oldest":
+        stmt = stmt.order_by(Photo.created_at.asc(), Photo.id.asc())
+    else:
+        stmt = stmt.order_by(Photo.created_at.desc(), Photo.id.desc())
+    total = session.scalar(select(func.count()).select_from(stmt.order_by(None).subquery()))
+    response.headers["X-Total-Count"] = str(int(total or 0))
+    if limit > 0:
+        stmt = stmt.offset(max(offset, 0)).limit(limit)
+    return [photo_out(session, photo) for photo in session.scalars(stmt).all()]
+
+
+@router.post("")
+async def upload_photos(
+    files: list[UploadFile] = File(...),
+    session: Session = Depends(require_auth),
+    settings: Settings = Depends(get_settings),
+) -> list[dict]:
+    from app.services.settings_store import get_value
+
+    limit = int(get_value(session, "upload_max_bytes"))
+    created = []
+    for upload in files:
+        raw = await _read_limited(upload, limit)
+        try:
+            stored, suffix = normalize_image(raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="That file is not an image") from exc
+        digest = sha256_bytes(raw)
+        duplicate = session.scalar(select(Photo.id).where(Photo.source_sha256 == digest))
+        photo = Photo(
+            title=Path(upload.filename or "Photo").stem,
+            source_sha256=digest,
+            media_type="photo",
+            depth_status="queued",
+        )
+        session.add(photo)
+        session.flush()
+        folder = photo_dir(settings, photo.id)
+        source = folder / f"source{suffix}"
+        source.write_bytes(stored)
+        photo.source_path = str(source)
+        photo.image_width, photo.image_height = write_preview(source, folder / "thumb.jpg")
+        photo.thumb_path = str(folder / "thumb.jpg")
+        refresh_hash(photo)
+        enqueue(session, "depth", photo_id=photo.id, message="Queued")
+        created.append(photo_out(session, photo, duplicate_of=duplicate))
+    return created
+
+
+@router.post("/quilt")
+async def upload_quilt(
+    image: UploadFile = File(...),
+    sidecar: UploadFile | None = File(None),
+    session: Session = Depends(require_auth),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    from app.services.settings_store import get_value
+
+    limit = int(get_value(session, "upload_max_bytes"))
+    raw = await _read_limited(image, limit)
+    suffix = Path(image.filename or "quilt.png").suffix.lower()
+    if suffix not in {".jpg", ".jpeg", ".png"}:
+        raise HTTPException(status_code=400, detail="A quilt is a JPEG or PNG")
+    photo = Photo(
+        title=Path(image.filename or "Quilt").stem,
+        source_sha256=sha256_bytes(raw),
+        media_type="quilt",
+        depth_status="done",
+        focus=0.5,
+        depth_scale=1,
+    )
+    session.add(photo)
+    session.flush()
+    folder = photo_dir(settings, photo.id)
+    source = folder / f"source{suffix if suffix != '.jpeg' else '.jpg'}"
+    source.write_bytes(raw)
+    photo.source_path = str(source)
+    photo.quilt_path = str(source)
+    from PIL import Image
+
+    opened = Image.open(io.BytesIO(raw))
+    photo.image_width, photo.image_height = opened.size
+    side_path = Path(str(source) + ".json")
+    if sidecar is not None and sidecar.filename:
+        side_path.write_bytes(await _read_limited(sidecar, 2_000_000))
+    else:
+        from app.services.decks import guess_quilt_layout, quilt_sidecar
+
+        columns, rows, aspect = guess_quilt_layout(image.filename or "", photo.image_width, photo.image_height)
+        side_path.write_text(json.dumps(quilt_sidecar(columns, rows, aspect), indent=2) + "\n", encoding="utf-8")
+    photo.sidecar_path = str(side_path)
+
+    preview = opened.convert("RGB")
+    preview.thumbnail((180, 320))
+    thumb = folder / "thumb.jpg"
+    preview.save(thumb, format="JPEG", quality=80)
+    photo.thumb_path = str(thumb)
+    photo.portrait_path = str(thumb)
+    refresh_hash(photo)
+    return photo_out(session, photo)
+
+
+@router.get("/{photo_id}")
+def get_photo(photo_id: int, session: Session = Depends(require_auth)) -> dict:
+    return photo_out(session, _photo(session, photo_id))
+
+
+@router.patch("/{photo_id}")
+def update_photo(
+    photo_id: int,
+    body: PhotoIn,
+    session: Session = Depends(require_auth),
+) -> dict:
+    photo = _photo(session, photo_id)
+    if body.title is not None:
+        photo.title = body.title.strip()
+    if body.description is not None:
+        photo.description = body.description
+    if body.tags is not None:
+        photo.tags = tags_text(body.tags)
+    if body.unique_on_device is not None:
+        photo.unique_on_device = body.unique_on_device
+    if body.fit_mode is not None:
+        if body.fit_mode not in {"cover", "width"}:
+            raise HTTPException(status_code=400, detail="Fit must be cover or width")
+        photo.fit_mode = body.fit_mode
+    if body.pan_x is not None:
+        photo.pan_x = float(body.pan_x)
+    if body.pan_y is not None:
+        photo.pan_y = float(body.pan_y)
+    if body.zoom is not None:
+        photo.zoom = max(float(body.zoom), 1.0)
+    if body.focus is not None:
+        photo.focus = min(max(float(body.focus), 0.0), 1.0)
+    if body.brightness is not None:
+        photo.brightness = _span(body.brightness)
+    if body.contrast is not None:
+        photo.contrast = _span(body.contrast)
+    if body.saturation is not None:
+        photo.saturation = _span(body.saturation)
+    if body.warmth is not None:
+        photo.warmth = _span(body.warmth)
+    if body.tint is not None:
+        photo.tint = _span(body.tint)
+    if body.hue is not None:
+        photo.hue = min(max(float(body.hue), -180.0), 180.0)
+    if body.depth_scale is not None:
+        photo.depth_scale = max(float(body.depth_scale), 0.0)
+    if body.output_format is not None:
+        if body.output_format not in {"", "jpg", "png"}:
+            raise HTTPException(status_code=400, detail="Format must be jpg or png")
+        photo.output_format = body.output_format or None
+    if body.layers is not None:
+        photo.layers.clear()
+        session.flush()
+        for index, layer in enumerate(body.layers):
+            if layer.kind not in {"rect", "text"}:
+                raise HTTPException(status_code=400, detail="Layer kind must be rect or text")
+            photo.layers.append(
+                Layer(
+                    sort_order=index,
+                    kind=layer.kind,
+                    text=layer.text,
+                    color=layer.color,
+                    opacity=layer.opacity,
+                    x=layer.x,
+                    y=layer.y,
+                    w=layer.w,
+                    h=layer.h,
+                    font_size=max(float(layer.font_size), 0.01),
+                    font=layer.font if known_font(layer.font) else "dejavu-sans",
+                    bold=bool(layer.bold),
+                    italic=bool(layer.italic),
+                    align=layer.align if layer.align in {"left", "center", "right"} else "left",
+                    radius=min(max(float(layer.radius), 0.0), 0.5),
+                    rotation=min(max(float(layer.rotation), 0.0), 360.0),
+                    depth=min(max(layer.depth, 0.0), 1.0),
+                    blend=layer.blend,
+                    sliced=bool(layer.sliced),
+                    enabled=layer.enabled,
+                )
+            )
+    if body.playlist_ids is not None:
+        _assign_playlists(session, photo, body.playlist_ids)
+    refresh_hash(photo)
+    if photo.media_type != "quilt" and photo.portrait_path and Path(photo.portrait_path).is_file():
+        from app.services.quilt import load_rgb, write_thumbnail
+
+        destination = Path(photo.thumb_path) if photo.thumb_path else Path(photo.portrait_path).with_name("thumb.jpg")
+        write_thumbnail(load_rgb(photo.portrait_path), photo, destination)
+        photo.thumb_path = str(destination)
+    return photo_out(session, photo)
+
+
+@router.post("/{photo_id}/render")
+def render_photo(photo_id: int, session: Session = Depends(require_auth)) -> dict:
+    photo = _photo(session, photo_id)
+    if photo.media_type != "quilt" and photo.depth_status != "done":
+        raise HTTPException(status_code=409, detail="Depth is still running")
+    job = enqueue(session, "quilt", photo_id=photo.id, message="Queued")
+    return {"job_id": job.id}
+
+
+@router.post("/{photo_id}/retry")
+def retry_depth(photo_id: int, session: Session = Depends(require_auth)) -> dict:
+    photo = _photo(session, photo_id)
+    if photo.media_type == "quilt":
+        raise HTTPException(status_code=400, detail="A quilt upload has no depth job")
+    active = session.scalar(
+        select(Job).where(Job.photo_id == photo.id, Job.kind == "depth", Job.status.in_(("queued", "running")))
+    )
+    if active is not None:
+        return {"job_id": active.id}
+    photo.depth_status = "queued"
+    job = enqueue(session, "depth", photo_id=photo.id, message="Queued")
+    return {"job_id": job.id}
+
+
+@router.post("/{photo_id}/sync")
+def sync_photo(photo_id: int, body: SyncBody, session: Session = Depends(require_auth)) -> dict:
+    photo = _photo(session, photo_id)
+    if not photo.quilt_path:
+        raise HTTPException(status_code=409, detail="Save the photo before sending it")
+    job = enqueue(session, "sync", photo_id=photo.id, device_id=body.device_id, force=True, message="Queued")
+    return {"job_id": job.id}
+
+
+@router.post("/{photo_id}/push")
+def push_photo(photo_id: int, session: Session = Depends(require_auth)) -> dict:
+    from app.services.publish import queue_photo_updates
+
+    photo = _photo(session, photo_id)
+    if not photo.quilt_path:
+        raise HTTPException(status_code=409, detail="Save the photo before sending it")
+    jobs = queue_photo_updates(session, photo)
+    return {"job_ids": [job.id for job in jobs]}
+
+
+@router.post("/{photo_id}/display")
+def display_photo(photo_id: int, body: SyncBody, session: Session = Depends(require_auth)) -> dict:
+    photo = _photo(session, photo_id)
+    if not photo.quilt_path:
+        raise HTTPException(status_code=409, detail="Save the photo before sending it")
+    job = enqueue(
+        session,
+        "display",
+        photo_id=photo.id,
+        device_id=body.device_id,
+        force=body.sync_display,
+        skip_deck=not body.sync_display,
+        message="Queued",
+    )
+    return {"job_id": job.id}
+
+
+@router.get("/{photo_id}/tile")
+def quilt_tile(photo_id: int, session: Session = Depends(require_auth)):
+    """One middle tile of an uploaded quilt, for the editor preview."""
+
+    from PIL import Image
+
+    from app.services.decks import center_tile, grid_from_sidecar, guess_quilt_layout
+
+    photo = _photo(session, photo_id)
+    path = Path(photo.quilt_path or photo.source_path or "")
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Quilt is not ready")
+    image = Image.open(path)
+    columns, rows = None, None
+    if photo.sidecar_path and Path(photo.sidecar_path).is_file():
+        found = grid_from_sidecar(Path(photo.sidecar_path).read_text(encoding="utf-8"))
+        if found is not None:
+            columns, rows = found
+    if columns is None or rows is None:
+        columns, rows, _aspect = guess_quilt_layout(path.name, image.width, image.height)
+    left, top, tile_w, tile_h = center_tile(image.width, image.height, columns, rows)
+    tile = image.crop((left, top, left + tile_w, top + tile_h)).convert("RGB")
+    buffer = io.BytesIO()
+    tile.save(buffer, format="JPEG", quality=85)
+    return Response(buffer.getvalue(), media_type="image/jpeg")
+
+
+@router.get("/{photo_id}/portrait")
+def portrait(photo_id: int, session: Session = Depends(require_auth)):
+    photo = _photo(session, photo_id)
+    return _file(photo.portrait_path or photo.source_path)
+
+
+@router.get("/{photo_id}/depth")
+def depth(photo_id: int, session: Session = Depends(require_auth)):
+    photo = _photo(session, photo_id)
+    return _file(photo.depth_path)
+
+
+@router.get("/{photo_id}/thumb")
+def thumb(photo_id: int, session: Session = Depends(require_auth)):
+    photo = _photo(session, photo_id)
+    return _file(photo.thumb_path or photo.portrait_path)
+
+
+@router.get("/{photo_id}/quilt")
+def download_quilt(photo_id: int, session: Session = Depends(require_auth)):
+    from app.services.decks import is_generic_sidecar
+
+    photo = _photo(session, photo_id)
+    path = Path(photo.quilt_path or "")
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Quilt is not ready")
+    name = (photo.title or f"photo-{photo.id}").replace(" ", "-").replace('"', "")
+    side = Path(photo.sidecar_path) if photo.sidecar_path else None
+    custom = side is not None and side.is_file() and not is_generic_sidecar(side.read_text(encoding="utf-8"))
+    if not custom:
+        return FileResponse(path, filename=f"{name}{path.suffix or '.jpg'}")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.write(path, path.name)
+        archive.write(side, path.name + ".json")
+    return Response(
+        buffer.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{name}-quilt.zip"'},
+    )
+
+
+@router.delete("/{photo_id}")
+def delete_photo(photo_id: int, session: Session = Depends(require_auth), settings: Settings = Depends(get_settings)) -> dict:
+    photo = _photo(session, photo_id)
+    session.execute(delete(PlaylistItem).where(PlaylistItem.photo_id == photo.id))
+    session.execute(update(Device).where(Device.solo_photo_id == photo.id).values(solo_photo_id=None))
+    folder = settings.library_dir / str(photo.id)
+    session.delete(photo)
+    session.flush()
+    if folder.is_dir():
+        shutil.rmtree(folder, ignore_errors=True)
+    return {"ok": True}
+
+
+def _assign_playlists(session: Session, photo: Photo, playlist_ids: list[int]) -> None:
+    from app.models import Playlist, PlaylistItem
+
+    wanted = set(playlist_ids)
+    current = list(session.scalars(select(PlaylistItem).where(PlaylistItem.photo_id == photo.id)))
+    for item in current:
+        if item.playlist_id not in wanted:
+            session.delete(item)
+    session.flush()
+    have = {item.playlist_id for item in current if item.playlist_id in wanted}
+    for playlist_id in wanted:
+        if playlist_id in have:
+            continue
+        playlist = session.get(Playlist, playlist_id)
+        if playlist is None:
+            continue
+        positions = [item.position for item in playlist.items]
+        session.add(PlaylistItem(playlist_id=playlist_id, photo_id=photo.id, position=(max(positions) + 1 if positions else 0)))
+
+
+def _span(value: float) -> float:
+    return min(max(float(value), -1.0), 1.0)
+
+
+def _photo(session: Session, photo_id: int) -> Photo:
+    photo = session.get(Photo, photo_id)
+    if photo is None:
+        raise HTTPException(status_code=404, detail="Photo not found")
+    return photo
+
+
+def _file(path: str):
+    if not path or not Path(path).is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(path)
+
+
+async def _read_limited(upload: UploadFile, limit: int) -> bytes:
+    chunks = []
+    total = 0
+    while True:
+        block = await upload.read(1024 * 1024)
+        if not block:
+            break
+        total += len(block)
+        if total > limit:
+            raise HTTPException(status_code=413, detail=f"Upload is larger than {limit} bytes")
+        chunks.append(block)
+    return b"".join(chunks)

@@ -1,0 +1,322 @@
+import { closestCenter, DndContext, KeyboardSensor, PointerSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
+import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
+import { GripVertical, Loader2 } from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { flushSync } from "react-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { api, type Photo, type Playlist, type PlaylistItem } from "../api";
+import { useStatus } from "../status";
+import { watchJob } from "../watchJob";
+
+type PlaybackDraft = {
+  name: string;
+};
+
+export function PlaylistPage() {
+  const params = useParams();
+  const navigate = useNavigate();
+  const id = Number(params.id);
+  const deleteDialog = useRef<HTMLDialogElement>(null);
+  const [playlist, setPlaylist] = useState<Playlist | null>(null);
+  const [photos, setPhotos] = useState<Photo[]>([]);
+  const [picked, setPicked] = useState<number[]>([]);
+  const [loadingPhotos, setLoadingPhotos] = useState(false);
+  const [draft, setDraft] = useState<PlaybackDraft | null>(null);
+  const [error, setError] = useState("");
+  const [devices, setDevices] = useState<{ id: number; label: string }[]>([]);
+  const [deviceId, setDeviceId] = useState(0);
+  const [sending, setSending] = useState<"" | "play" | "sync">("");
+  const [phase, setPhase] = useState("");
+  const [sendError, setSendError] = useState("");
+  const playbackDialog = useRef<HTMLDialogElement>(null);
+  const photosDialog = useRef<HTMLDialogElement>(null);
+  const alive = useRef(true);
+  const cancelSend = useRef(false);
+  const setStatus = useStatus();
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  function load() {
+    api.playlist(id).then(setPlaylist).catch((reason: Error) => setStatus(reason.message));
+  }
+
+  useEffect(() => {
+    load();
+    api.devices().then((rows) => {
+      setDevices(rows);
+      if (rows[0]) setDeviceId(rows[0].id);
+    }).catch(() => undefined);
+  }, [id]);
+
+  if (!playlist) return <h1>Playlist</h1>;
+  const items = playlist.items || [];
+  const included = new Set(items.map((item) => item.photo_id));
+  const available = photos.filter((photo) => !included.has(photo.id));
+
+  function show(dialog: HTMLDialogElement | null) {
+    if (dialog && !dialog.open) dialog.showModal();
+  }
+
+  function openPlayback() {
+    flushSync(() => {
+      setError("");
+      setDraft({ name: playlist!.name });
+    });
+    show(playbackDialog.current);
+  }
+
+  function savePlayback(event: FormEvent) {
+    event.preventDefault();
+    if (!draft || !draft.name.trim()) return;
+    api.savePlaylist(id, { name: draft.name.trim() }).then((saved) => {
+      setPlaylist(saved);
+      playbackDialog.current?.close();
+      setStatus("Playback saved");
+    }).catch((reason: Error) => {
+      setError(reason.message);
+      setStatus(reason.message);
+    });
+  }
+
+  function openPhotos() {
+    flushSync(() => {
+      setError("");
+      setPicked([]);
+      setLoadingPhotos(true);
+    });
+    show(photosDialog.current);
+    api.photos(new URLSearchParams()).then(setPhotos).catch((reason: Error) => {
+      setError(reason.message);
+      setStatus(reason.message);
+    }).finally(() => setLoadingPhotos(false));
+  }
+
+  function addPhotos() {
+    if (picked.length === 0) return;
+    api.addPlaylistPhotos(id, picked).then((next) => {
+      setPlaylist(next);
+      setPicked([]);
+      photosDialog.current?.close();
+      setStatus("Photos added");
+    }).catch((reason: Error) => {
+      setError(reason.message);
+      setStatus(reason.message);
+    });
+  }
+
+  function saveItems(next: PlaylistItem[]) {
+    setPlaylist({ ...playlist!, items: next, count: next.length });
+    api.setItems(
+      id,
+      next.map((item) => ({
+        photo_id: item.photo_id,
+        duration_ms: item.duration_ms,
+        transition: item.transition,
+        transition_duration_ms: item.transition_duration_ms,
+      })),
+    ).then(setPlaylist).catch((reason: Error) => setStatus(reason.message));
+  }
+
+  async function publishPlaylist(sync: boolean) {
+    setSending(sync ? "sync" : "play");
+    setSendError("");
+    setPhase(sync ? "Syncing" : "Playing");
+    setStatus(sync ? "Syncing" : "Playing");
+    cancelSend.current = false;
+    try {
+      const job = await api.publish(id, deviceId, sync);
+      const outcome = await watchJob(job.job_id, (message) => {
+        setPhase(message);
+        setStatus(message);
+      }, { cancelled: () => cancelSend.current, alive: () => alive.current });
+      if (outcome === "cancelled") {
+        setPhase("Cancelled");
+        setStatus("Cancelled");
+      }
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "The send failed";
+      setSendError(message);
+      setPhase("");
+      setStatus(message);
+    } finally {
+      if (alive.current) setSending("");
+    }
+  }
+
+  return (
+    <div className="page-stack">
+      <div className="playlist-head">
+        <h1>{playlist.name}</h1>
+        <button type="button" className="secondary" onClick={openPlayback}>Edit Playback</button>
+      </div>
+      {devices.length > 0 && (
+        <section className="panel" aria-labelledby="playlist-device">
+          <h2 id="playlist-device">Device</h2>
+          <div className="fields">
+            <label>
+              Device
+              <select value={deviceId} onChange={(event) => setDeviceId(Number(event.target.value))}>
+                {devices.map((device) => <option key={device.id} value={device.id}>{device.label}</option>)}
+              </select>
+            </label>
+            <div className="actions">
+              <button type="button" onClick={() => publishPlaylist(false)} disabled={sending !== ""}>Play Playlist</button>
+              <button type="button" className="secondary" onClick={() => publishPlaylist(true)} disabled={sending !== ""}>Sync Playlist</button>
+            </div>
+            {(sending || phase) && !sendError && (
+              <div className="working-row">
+                <p className={sending ? "notice working" : "notice ok"} role="status">
+                  {sending && <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />}
+                  {phase}
+                </p>
+                {sending && (
+                  <button type="button" className="secondary" onClick={() => { cancelSend.current = true; setPhase("Cancelling"); setStatus("Cancelling"); }}>
+                    Cancel
+                  </button>
+                )}
+              </div>
+            )}
+            {sendError && <p className="notice bad" role="alert">{sendError}</p>}
+          </div>
+        </section>
+      )}
+      <section className="panel" aria-labelledby="playlist-photos">
+        <h2 id="playlist-photos">Photos</h2>
+        <PlaylistOrder items={items} onChange={saveItems} />
+        <div className="actions">
+          <button type="button" onClick={openPhotos}>Add Photos</button>
+          <a className="button secondary" href={`/api/playlists/${id}/export?include_photos=false`}>Download Playlist</a>
+          <a className="button secondary" href={`/api/playlists/${id}/export?include_photos=true`}>Download with Photos</a>
+        </div>
+      </section>
+      <div className="actions delete-row">
+        <button type="button" className="danger" onClick={() => deleteDialog.current?.showModal()} disabled={sending !== ""}>
+          Delete Playlist
+        </button>
+      </div>
+      <dialog className="dialog" ref={deleteDialog} aria-labelledby="delete-playlist">
+        <h2 id="delete-playlist">Delete Playlist</h2>
+        <p>This removes the playlist. The photos stay in the library.</p>
+        <div className="row">
+          <button
+            type="button"
+            className="danger"
+            onClick={() => {
+              api.deletePlaylist(id).then(() => navigate("/playlists")).catch((err: Error) => {
+                setError(err.message);
+                setStatus(err.message);
+                deleteDialog.current?.close();
+              });
+            }}
+          >
+            Delete Playlist
+          </button>
+          <button type="button" className="secondary" onClick={() => deleteDialog.current?.close()}>Cancel</button>
+        </div>
+      </dialog>
+      <dialog className="dialog" ref={playbackDialog} aria-labelledby="edit-playback">
+        <form className="fields" onSubmit={savePlayback}>
+          <h2 id="edit-playback">Edit Playback</h2>
+          {error && <p className="notice bad" role="alert">{error}</p>}
+          <label>
+            Name
+            <input value={draft?.name || ""} onChange={(event) => setDraft((current) => current && { ...current, name: event.target.value })} />
+          </label>
+          <div className="actions">
+            <button type="submit" disabled={!draft?.name.trim()}>Save Playback</button>
+            <button type="button" className="secondary" onClick={() => playbackDialog.current?.close()}>Cancel</button>
+          </div>
+        </form>
+      </dialog>
+      <dialog className="dialog wide" ref={photosDialog} aria-labelledby="add-photos">
+        <h2 id="add-photos">Add Photos</h2>
+        {error && <p className="notice bad" role="alert">{error}</p>}
+        {loadingPhotos && <p className="notice working" role="status">Loading</p>}
+        {!loadingPhotos && available.length === 0 && <p className="muted">No Photos</p>}
+        <div className="picker">
+          {available.map((photo) => {
+            const title = photo.title || "Photo";
+            return (
+              <label key={photo.id} className={picked.includes(photo.id) ? "picked" : undefined}>
+                <input
+                  type="checkbox"
+                  checked={picked.includes(photo.id)}
+                  onChange={(event) => {
+                    setPicked(event.target.checked ? [...picked, photo.id] : picked.filter((item) => item !== photo.id));
+                  }}
+                />
+                {photo.thumb_url && <img src={photo.thumb_url} alt={title} />}
+                <span>{title}</span>
+              </label>
+            );
+          })}
+        </div>
+        <div className="actions">
+          <button type="button" disabled={picked.length === 0} onClick={addPhotos}>Add Selected</button>
+          <button type="button" className="secondary" onClick={() => photosDialog.current?.close()}>Cancel</button>
+        </div>
+      </dialog>
+    </div>
+  );
+}
+
+function PlaylistOrder({ items, onChange }: { items: PlaylistItem[]; onChange: (next: PlaylistItem[]) => void }) {
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+
+  function onDragEnd(event: DragEndEvent) {
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    const oldIndex = items.findIndex((item) => String(item.id) === String(active.id));
+    const newIndex = items.findIndex((item) => String(item.id) === String(over.id));
+    if (oldIndex < 0 || newIndex < 0) return;
+    onChange(arrayMove(items, oldIndex, newIndex));
+  }
+
+  if (items.length === 0) return <p className="muted">No Photos</p>;
+
+  return (
+    <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+      <SortableContext items={items.map((item) => item.id)} strategy={verticalListSortingStrategy}>
+        <ul className="playlist-photos">
+          {items.map((item) => (
+            <PlaylistPhoto key={item.id} item={item} onDelete={() => onChange(items.filter((row) => row.id !== item.id))} />
+          ))}
+        </ul>
+      </SortableContext>
+    </DndContext>
+  );
+}
+
+function PlaylistPhoto({ item, onDelete }: { item: PlaylistItem; onDelete: () => void }) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: item.id });
+  const title = item.photo?.title || "Photo";
+  const style = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+  };
+  return (
+    <li ref={setNodeRef} style={style} className={isDragging ? "playlist-photo dragging" : "playlist-photo"}>
+      <button type="button" className="drag-handle" aria-label={`Reorder ${title}`} {...attributes} {...listeners}>
+        <GripVertical size={18} strokeWidth={1.75} aria-hidden="true" />
+      </button>
+      <Link className="playlist-thumb-link" to={`/editor/${item.photo_id}`} aria-label={`Edit ${title}`}>
+        {item.photo?.thumb_url ? (
+          <img src={item.photo.thumb_url} alt="" />
+        ) : (
+          <span className="playlist-thumb" />
+        )}
+      </Link>
+      <p title={title}>{title}</p>
+      <button type="button" className="secondary" aria-label={`Delete ${title}`} onClick={onDelete}>Delete</button>
+    </li>
+  );
+}

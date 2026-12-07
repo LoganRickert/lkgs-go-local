@@ -1,0 +1,177 @@
+import { Loader2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { api, type Device, type Photo, type Playlist } from "../api";
+import { useStatus } from "../status";
+
+function statusClass(status: string) {
+  if (status === "done") return "pill ok";
+  if (status === "failed") return "pill bad";
+  if (status === "queued" || status === "running") return "pill wait";
+  return "pill";
+}
+
+function HomePlaylist({ playlist }: { playlist: Playlist }) {
+  const covers = (playlist.covers || []).filter((cover) => cover.thumb_url);
+  const shown = covers.slice(0, covers.length > 4 ? 3 : 4);
+  const extra = covers.length - shown.length;
+  const photos = playlist.count === 1 ? "1 Photo" : `${playlist.count} Photos`;
+  return (
+    <li>
+      <Link to={`/playlists/${playlist.id}`}>
+        <span className="home-covers" aria-hidden="true">
+          {shown.length === 0 && <span className="home-cover empty" />}
+          {shown.map((cover, index) => (
+            <img key={`${cover.thumb_url}-${index}`} className="home-cover" src={cover.thumb_url || ""} alt="" />
+          ))}
+          {extra > 0 && <span className="home-cover more">+{extra}</span>}
+        </span>
+        <span className="device-copy">
+          <span className="device-name" title={playlist.name}>{playlist.name}</span>
+          <span className="muted">{photos}</span>
+        </span>
+      </Link>
+    </li>
+  );
+}
+
+function statusLabel(status: string) {
+  if (status === "done") return "Ready";
+  if (status === "queued") return "Queued";
+  if (status === "running") return "Running";
+  if (status === "failed") return "Depth Failed";
+  return status;
+}
+
+export function HomePage() {
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [playlists, setPlaylists] = useState<Playlist[]>([]);
+  const [photos, setPhotos] = useState<Photo[]>([]);
+  const [ip, setIp] = useState("");
+  const [scanning, setScanning] = useState(false);
+  const setStatus = useStatus();
+
+  function scan() {
+    setScanning(true);
+    setStatus("Scanning");
+    api.scan()
+      .then(setDevices)
+      .then(() => setStatus("Scan finished"))
+      .catch((error: Error) => setStatus(error.message))
+      .finally(() => setScanning(false));
+  }
+
+  async function load() {
+    const [nextDevices, nextPlaylists, nextPhotos] = await Promise.all([
+      api.devices(),
+      api.playlists(),
+      api.photos(new URLSearchParams({ sort: "newest", limit: "20" })),
+    ]);
+    setDevices(nextDevices);
+    setPlaylists(nextPlaylists);
+    setPhotos(nextPhotos.slice(0, 20));
+  }
+
+  useEffect(() => {
+    load().catch((error: Error) => setStatus(error.message));
+    const timer = window.setInterval(() => {
+      load().catch(() => undefined);
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [setStatus]);
+
+  const latestPlaylists = [...playlists]
+    .sort((left, right) => (Date.parse(right.created_at || "") || 0) - (Date.parse(left.created_at || "") || 0))
+    .slice(0, 5);
+
+  return (
+    <>
+      <h1>LKGS Local</h1>
+      <div className="stack home">
+        <section className="card" aria-labelledby="devices-heading" aria-busy={scanning}>
+          <div className="spread">
+            <h2 id="devices-heading">Devices</h2>
+            <button type="button" className="secondary" onClick={scan} disabled={scanning} aria-busy={scanning}>
+              {scanning && <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />}
+              {scanning ? "Scanning" : "Scan Now"}
+            </button>
+          </div>
+          {devices.length === 0 ? (
+            <p className="muted">{scanning ? "Scanning" : "No Devices"}</p>
+          ) : (
+            <ul className="device-list">
+              {devices.map((device) => (
+                <li key={device.id}>
+                  <Link to={`/devices/${device.id}`}>
+                    <span className={device.online ? "device-mark on" : "device-mark"} aria-hidden="true" />
+                    <span className="device-copy">
+                      <span className="device-name">{device.label}</span>
+                      <span className="muted">{device.ip}</span>
+                    </span>
+                    <span className={device.online ? "pill ok" : "pill"}>{device.online ? "Online" : "Offline"}</span>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+          <form
+            className="device-add"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!ip.trim()) return;
+              api.addDevice(ip.trim(), "").then(() => load()).then(() => setIp("")).catch((error: Error) => setStatus(error.message));
+            }}
+          >
+            <label htmlFor="device-ip">IP Address</label>
+            <input id="device-ip" value={ip} onChange={(event) => setIp(event.target.value)} inputMode="decimal" />
+            <button type="submit" disabled={!ip.trim()}>Add Device</button>
+          </form>
+        </section>
+        <section className="card" aria-labelledby="playlists-heading">
+          <div className="spread">
+            <h2 id="playlists-heading">Playlists</h2>
+            <Link className="card-link" to="/playlists">All Playlists</Link>
+          </div>
+          {latestPlaylists.length === 0 ? (
+            <p className="muted">No Playlists</p>
+          ) : (
+            <ul className="home-playlists">
+              {latestPlaylists.map((playlist) => (
+                <HomePlaylist key={playlist.id} playlist={playlist} />
+              ))}
+            </ul>
+          )}
+        </section>
+        <section className="card" aria-labelledby="uploads-heading">
+          <h2 id="uploads-heading">Uploads</h2>
+          {photos.length === 0 ? (
+            <p className="muted">No Uploads</p>
+          ) : (
+            <ul className="upload-grid">
+              {photos.map((photo) => {
+                const title = photo.title || "Photo";
+                const label = statusLabel(photo.depth_status);
+                return (
+                  <li key={photo.id}>
+                    <Link to={`/editor/${photo.id}`} aria-label={`${title}, ${label}`}>
+                      {photo.thumb_url ? (
+                        <img src={photo.thumb_url} alt={title} />
+                      ) : (
+                        <span className="upload-fallback">{label}</span>
+                      )}
+                      {photo.depth_status === "done" ? (
+                        <span className="sr-only">{label}</span>
+                      ) : (
+                        <span className={statusClass(photo.depth_status)}>{label}</span>
+                      )}
+                    </Link>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+      </div>
+    </>
+  );
+}

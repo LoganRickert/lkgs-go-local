@@ -1,0 +1,84 @@
+"""SQLite session factory."""
+
+from collections.abc import Iterator
+
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+
+from app.config import Settings
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+def make_engine(settings: Settings):
+    settings.ensure_dirs()
+    engine = create_engine(
+        f"sqlite:///{settings.database_path}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _sqlite_pragmas(connection, _record) -> None:
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
+        cursor.close()
+
+    return engine
+
+
+def make_session_factory(settings: Settings) -> sessionmaker[Session]:
+    engine = make_engine(settings)
+    from app import models
+
+    Base.metadata.create_all(engine)
+    _ensure_columns(engine)
+    _ = models
+    return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+def _ensure_columns(engine) -> None:
+    with engine.begin() as connection:
+        rows = connection.exec_driver_sql("PRAGMA table_info(devices)").fetchall()
+        names = {row[1] for row in rows}
+        if rows and "solo_photo_id" not in names:
+            connection.exec_driver_sql("ALTER TABLE devices ADD COLUMN solo_photo_id INTEGER")
+        job_rows = connection.exec_driver_sql("PRAGMA table_info(jobs)").fetchall()
+        job_names = {row[1] for row in job_rows}
+        if job_rows and "skip_deck" not in job_names:
+            connection.exec_driver_sql("ALTER TABLE jobs ADD COLUMN skip_deck BOOLEAN NOT NULL DEFAULT 0")
+        layer_rows = connection.exec_driver_sql("PRAGMA table_info(layers)").fetchall()
+        layer_names = {row[1] for row in layer_rows}
+        if layer_rows and "bold" not in layer_names:
+            connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN bold BOOLEAN NOT NULL DEFAULT 0")
+        if layer_rows and "italic" not in layer_names:
+            connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN italic BOOLEAN NOT NULL DEFAULT 0")
+        if layer_rows and "align" not in layer_names:
+            connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN align VARCHAR(16) NOT NULL DEFAULT 'left'")
+        if layer_rows and "radius" not in layer_names:
+            connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN radius FLOAT NOT NULL DEFAULT 0")
+        if layer_rows and "font" not in layer_names:
+            connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN font VARCHAR(32) NOT NULL DEFAULT 'dejavu-sans'")
+        if layer_rows and "sliced" not in layer_names:
+            connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN sliced BOOLEAN NOT NULL DEFAULT 0")
+        if layer_rows and "rotation" not in layer_names:
+            connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN rotation FLOAT NOT NULL DEFAULT 0")
+        photo_rows = connection.exec_driver_sql("PRAGMA table_info(photos)").fetchall()
+        photo_names = {row[1] for row in photo_rows}
+        for column in ("brightness", "contrast", "saturation", "warmth", "tint", "hue"):
+            if photo_rows and column not in photo_names:
+                connection.exec_driver_sql(f"ALTER TABLE photos ADD COLUMN {column} FLOAT NOT NULL DEFAULT 0")
+
+
+def session_scope(factory: sessionmaker[Session]) -> Iterator[Session]:
+    session = factory()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()

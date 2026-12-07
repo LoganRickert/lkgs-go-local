@@ -1,0 +1,151 @@
+"""Crop a photo to the Go's tall frame, and turn a depth map into a scale."""
+
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+TARGET_ADJACENT_PX = 2.0
+
+
+@dataclass(frozen=True)
+class FramePlacement:
+    """Source rectangle, and where it sits on the frame as fractions from 0 to 1."""
+
+    src_x: float
+    src_y: float
+    src_w: float
+    src_h: float
+    dest_x: float
+    dest_y: float
+    dest_w: float
+    dest_h: float
+
+
+def frame_placement(
+    image_width: int,
+    image_height: int,
+    fit_mode: str,
+    pan_x: float,
+    pan_y: float,
+    zoom: float,
+    frame_width: int,
+    frame_height: int,
+) -> FramePlacement:
+    """Place the photo on the tile without stretching it.
+
+    Width matches the tile width. A shorter photo leaves black above and below.
+    Cover matches the tile height. A narrower photo leaves black at the sides.
+    """
+
+    zoom = max(float(zoom), 0.05)
+    pan_x = float(np.clip(pan_x, -1.0, 1.0))
+    pan_y = float(np.clip(pan_y, -1.0, 1.0))
+    image_w = max(float(image_width), 1.0)
+    image_h = max(float(image_height), 1.0)
+    frame_aspect = max(float(frame_width), 1.0) / max(float(frame_height), 1.0)
+    image_aspect = image_w / image_h
+
+    if fit_mode == "width":
+        dest_w = 1.0
+        dest_h = min(1.0, frame_aspect / image_aspect)
+        fit_w = image_w
+        fit_h = image_h
+        if dest_h >= 1.0:
+            fit_h = min(image_h, image_w / frame_aspect)
+            fit_w = fit_h * frame_aspect
+    else:
+        dest_h = 1.0
+        dest_w = min(1.0, image_aspect / frame_aspect)
+        fit_w = image_w
+        fit_h = image_h
+        if dest_w >= 1.0:
+            fit_w = min(image_w, image_h * frame_aspect)
+            fit_h = fit_w / frame_aspect
+
+    scale = min(1.0, 1.0 / zoom)
+    src_w = max(fit_w * scale, 1.0)
+    src_h = max(fit_h * scale, 1.0)
+    src_x = max(image_w - src_w, 0.0) * (pan_x + 1.0) / 2.0
+    src_y = max(image_h - src_h, 0.0) * (pan_y + 1.0) / 2.0
+    return FramePlacement(
+        src_x,
+        src_y,
+        src_w,
+        src_h,
+        (1.0 - dest_w) / 2.0,
+        (1.0 - dest_h) / 2.0,
+        dest_w,
+        dest_h,
+    )
+
+
+def paint_frame(
+    image: np.ndarray,
+    placement: FramePlacement,
+    out_width: int,
+    out_height: int,
+    fill: float = 0,
+) -> np.ndarray:
+    """Draw the placed photo on a black tile. The photo keeps its aspect ratio."""
+
+    if image.ndim == 2:
+        canvas = np.full((out_height, out_width), fill, dtype=image.dtype)
+    else:
+        canvas = np.zeros((out_height, out_width, image.shape[2]), dtype=image.dtype)
+        if fill:
+            canvas[:] = fill
+    height, width = image.shape[:2]
+    x0 = min(max(int(round(placement.src_x)), 0), width - 1)
+    y0 = min(max(int(round(placement.src_y)), 0), height - 1)
+    x1 = min(max(int(round(placement.src_x + placement.src_w)), x0 + 1), width)
+    y1 = min(max(int(round(placement.src_y + placement.src_h)), y0 + 1), height)
+    resized = resize_to(image[y0:y1, x0:x1], max(int(round(placement.dest_w * out_width)), 1), max(int(round(placement.dest_h * out_height)), 1))
+    dx = min(max(int(round(placement.dest_x * out_width)), 0), out_width - 1)
+    dy = min(max(int(round(placement.dest_y * out_height)), 0), out_height - 1)
+    dw = min(resized.shape[1], out_width - dx)
+    dh = min(resized.shape[0], out_height - dy)
+    canvas[dy : dy + dh, dx : dx + dw] = resized[:dh, :dw]
+    return canvas
+
+
+def resize_to(image: np.ndarray, width: int, height: int) -> np.ndarray:
+    shrinking = image.shape[1] >= width and image.shape[0] >= height
+    interpolation = cv2.INTER_AREA if shrinking else cv2.INTER_LINEAR
+    return cv2.resize(image, (width, height), interpolation=interpolation)
+
+
+def suggested_depth_scale(disparity: np.ndarray, view_count: int = 66) -> float:
+    """Scale that puts about 2 px of shift between neighboring quilt views."""
+
+    if disparity.size == 0 or view_count < 2:
+        return 4.0
+    low, high = np.percentile(disparity.astype(np.float32), [5, 95])
+    spread = float(high - low)
+    steps = view_count - 1
+    if spread < 1e-4:
+        return 4.0
+    return float(TARGET_ADJACENT_PX * steps / (2.0 * spread))
+
+
+def subject_focus(disparity: np.ndarray) -> float:
+    """0 to 1 focus on the upper middle of a portrait, where a subject usually sits."""
+
+    height, width = disparity.shape
+    y0, y1 = int(height * 0.18), max(int(height * 0.50), 1)
+    x0, x1 = int(width * 0.20), max(int(width * 0.80), 1)
+    sample = disparity[y0:y1, x0:x1]
+    if sample.size == 0:
+        return 0.5
+    return float(np.clip(np.median(sample), 0.0, 1.0))
+
+
+def normalize_near(depth: np.ndarray) -> np.ndarray:
+    """Map a nearer-is-larger depth map onto 0 (far) to 1 (near)."""
+
+    low = float(np.percentile(depth, 1))
+    high = float(np.percentile(depth, 99))
+    if high - low < 1e-6:
+        return np.zeros_like(depth, dtype=np.float32)
+    scaled = np.clip((depth.astype(np.float32) - low) / (high - low), 0.0, 1.0)
+    return scaled.astype(np.float32)

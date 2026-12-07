@@ -1,0 +1,303 @@
+"""Pack a framed photo into the Go quilt. The browser never sees this image."""
+
+import json
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from app.models import Layer, Photo
+from app.services.decks import preset_layout, quilt_sidecar
+from app.services.framing import frame_placement, paint_frame, resize_to
+from app.services.grade import grade_rgb
+from app.services.layers import apply_layers
+
+
+def load_rgb(path: str) -> np.ndarray:
+    image = Image.open(path).convert("RGB")
+    return np.asarray(image)
+
+
+def load_depth(path: str) -> np.ndarray:
+    image = Image.open(path)
+    array = np.asarray(image).astype(np.float32)
+    if array.ndim == 3:
+        array = array[:, :, 0]
+    peak = float(array.max()) if array.size else 0.0
+    if peak > 1.0:
+        array = array / 255.0
+    return np.clip(array, 0.0, 1.0)
+
+
+def save_image(path: Path, rgb: np.ndarray, fmt: str, quality: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = Image.fromarray(rgb, mode="RGB")
+    if fmt == "png":
+        image.save(path, format="PNG")
+    else:
+        image.save(path, format="JPEG", quality=int(quality), optimize=True)
+
+
+def render_photo(
+    photo: Photo,
+    layers: list[Layer],
+    preset: str,
+    fmt: str,
+    quality: int,
+    destination: Path,
+) -> tuple[Path, Path]:
+    layout = preset_layout(preset)
+    color = load_rgb(photo.portrait_path or photo.source_path)
+    if photo.depth_path and Path(photo.depth_path).is_file() and photo.media_type != "quilt":
+        color = grade_rgb(
+            color,
+            getattr(photo, "brightness", 0) or 0,
+            getattr(photo, "contrast", 0) or 0,
+            getattr(photo, "saturation", 0) or 0,
+            getattr(photo, "warmth", 0) or 0,
+            getattr(photo, "tint", 0) or 0,
+            getattr(photo, "hue", 0) or 0,
+        )
+        depth = load_depth(photo.depth_path)
+        if depth.shape[:2] != color.shape[:2]:
+            depth = resize_to(depth, color.shape[1], color.shape[0])
+        tile_width = int(layout["tile_width"])
+        tile_height = int(layout["tile_height"])
+        placement = frame_placement(
+            color.shape[1],
+            color.shape[0],
+            photo.fit_mode,
+            photo.pan_x,
+            photo.pan_y,
+            photo.zoom,
+            tile_width,
+            tile_height,
+        )
+        framed, framed_depth, origin = _oversample_sides(
+            color,
+            depth,
+            placement,
+            tile_width,
+            tile_height,
+            _side_margin(photo.focus, photo.depth_scale),
+        )
+        center = slice(origin, origin + tile_width)
+        framed[:, center], framed_depth[:, center] = apply_layers(framed[:, center], framed_depth[:, center], layers)
+        shaped = (framed_depth.astype(np.float32) - np.float32(photo.focus)) * np.float32(photo.depth_scale)
+        views = [
+            view[:, center]
+            for view in render_forward(framed, shaped, int(layout["columns"]) * int(layout["rows"]))
+        ]
+        quilt = pack_views(
+            views,
+            columns=int(layout["columns"]),
+            rows=int(layout["rows"]),
+            tile_width=int(layout["tile_width"]),
+            tile_height=int(layout["tile_height"]),
+            canvas_width=int(layout["canvas_width"]),
+            canvas_height=int(layout["canvas_height"]),
+        )
+    else:
+        quilt = load_rgb(photo.quilt_path or photo.source_path)
+        quilt = resize_to(quilt, int(layout["canvas_width"]), int(layout["canvas_height"]))
+    suffix = "png" if fmt == "png" else "jpg"
+    image_path = destination.with_suffix(f".{suffix}")
+    save_image(image_path, quilt, suffix, quality)
+    sidecar = quilt_sidecar(int(layout["columns"]), int(layout["rows"]), float(layout["aspect"]))
+    sidecar_path = Path(str(image_path) + ".json")
+    sidecar_path.write_text(json.dumps(sidecar, indent=2) + "\n", encoding="utf-8")
+    return image_path, sidecar_path
+
+
+def _side_margin(focus: float, depth_scale: float) -> int:
+    """Pixels a side view can shift. That is as far as extra samples can help."""
+
+    reach = max(float(focus), 1.0 - float(focus)) * abs(float(depth_scale))
+    return int(math.ceil(reach))
+
+
+def _oversample_sides(
+    color: np.ndarray,
+    depth: np.ndarray,
+    placement,
+    tile_width: int,
+    tile_height: int,
+    margin: int,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Add real photo and depth beside the frame when the source still has pixels there.
+
+    The straight-on tile stays put. A side view can slide the extra columns in
+    instead of cutting off the edge.
+    """
+
+    framed = paint_frame(color, placement, tile_width, tile_height)
+    framed_depth = paint_frame(depth, placement, tile_width, tile_height, fill=0)
+    if margin <= 0:
+        return framed, framed_depth, 0
+    image_height, image_width = color.shape[:2]
+    x0 = min(max(int(round(placement.src_x)), 0), image_width - 1)
+    y0 = min(max(int(round(placement.src_y)), 0), image_height - 1)
+    x1 = min(max(int(round(placement.src_x + placement.src_w)), x0 + 1), image_width)
+    y1 = min(max(int(round(placement.src_y + placement.src_h)), y0 + 1), image_height)
+    src_w = x1 - x0
+    dest_w = max(int(round(placement.dest_w * tile_width)), 1)
+    dest_h = max(int(round(placement.dest_h * tile_height)), 1)
+    dest_y = min(max(int(round(placement.dest_y * tile_height)), 0), tile_height - 1)
+    out_per_src = dest_w / src_w
+    take_left = min(x0, margin / out_per_src)
+    take_right = min(image_width - x1, margin / out_per_src)
+    left_pad = int(round(take_left * out_per_src))
+    right_pad = int(round(take_right * out_per_src))
+    if left_pad <= 0 and right_pad <= 0:
+        return framed, framed_depth, 0
+    wide_w = tile_width + left_pad + right_pad
+    wide = np.zeros((tile_height, wide_w, color.shape[2]), dtype=color.dtype)
+    wide_depth = np.zeros((tile_height, wide_w), dtype=np.float32)
+    wide[:, left_pad : left_pad + tile_width] = framed
+    wide_depth[:, left_pad : left_pad + tile_width] = framed_depth
+    _paint_margin(color, depth, x0 - take_left, y0, take_left, y1 - y0, wide, wide_depth, 0, dest_y, left_pad, dest_h)
+    _paint_margin(
+        color,
+        depth,
+        float(x1),
+        y0,
+        take_right,
+        y1 - y0,
+        wide,
+        wide_depth,
+        left_pad + tile_width,
+        dest_y,
+        right_pad,
+        dest_h,
+    )
+    return wide, wide_depth, left_pad
+
+
+def _paint_margin(
+    color: np.ndarray,
+    depth: np.ndarray,
+    src_x: float,
+    src_y: int,
+    src_w: float,
+    src_h: int,
+    wide: np.ndarray,
+    wide_depth: np.ndarray,
+    dest_x: int,
+    dest_y: int,
+    dest_w: int,
+    dest_h: int,
+) -> None:
+    if dest_w <= 0 or src_w <= 0 or src_h <= 0:
+        return
+    image_height, image_width = color.shape[:2]
+    x0 = min(max(int(round(src_x)), 0), image_width - 1)
+    x1 = min(max(int(round(src_x + src_w)), x0 + 1), image_width)
+    y0 = min(max(src_y, 0), image_height - 1)
+    y1 = min(max(src_y + src_h, y0 + 1), image_height)
+    y_end = min(dest_y + dest_h, wide.shape[0])
+    paint_h = y_end - dest_y
+    if paint_h <= 0:
+        return
+    wide[dest_y:y_end, dest_x : dest_x + dest_w] = resize_to(color[y0:y1, x0:x1], dest_w, paint_h)
+    wide_depth[dest_y:y_end, dest_x : dest_x + dest_w] = resize_to(depth[y0:y1, x0:x1], dest_w, paint_h)
+
+
+def render_forward(color: np.ndarray, disparity: np.ndarray, view_count: int) -> list[np.ndarray]:
+    """Splat far to near so a closer pixel covers what is behind it."""
+
+    if view_count < 1:
+        raise ValueError("view_count must be positive")
+    order = np.argsort(disparity, axis=1)
+    betas = np.linspace(-1.0, 1.0, view_count, dtype=np.float32)
+    return [_splat_view(color, disparity, order, float(beta)) for beta in betas]
+
+
+def _splat_view(color: np.ndarray, disparity: np.ndarray, order: np.ndarray, beta: float) -> np.ndarray:
+    height, width = disparity.shape
+    canvas = np.zeros_like(color)
+    depth_at = np.full((height, width), np.float32(1e9), np.float32)
+    known = np.zeros((height, width), dtype=bool)
+    columns = np.arange(width, dtype=np.float32)
+    for y in range(height):
+        src = order[y]
+        dest = np.rint(columns[src] - disparity[y, src] * beta).astype(np.int32)
+        valid = (dest >= 0) & (dest < width)
+        dest = dest[valid]
+        src = src[valid]
+        canvas[y, dest] = color[y, src]
+        depth_at[y, dest] = disparity[y, src]
+        known[y, dest] = True
+    return _fill_holes(canvas, depth_at, known)
+
+
+def _fill_holes(canvas: np.ndarray, depth_at: np.ndarray, known: np.ndarray) -> np.ndarray:
+    holes = ~known
+    if not np.any(holes):
+        return canvas
+    height, _width = holes.shape
+    for y in range(height):
+        if not holes[y].any():
+            continue
+        present = np.flatnonzero(known[y])
+        if present.size == 0:
+            continue
+        missing = np.flatnonzero(holes[y])
+        left = np.clip(np.searchsorted(present, missing, side="left") - 1, 0, present.size - 1)
+        right = np.clip(np.searchsorted(present, missing, side="right"), 0, present.size - 1)
+        left_x = present[left]
+        right_x = present[right]
+        choose = np.where(depth_at[y, left_x] <= depth_at[y, right_x], left_x, right_x)
+        canvas[y, missing] = canvas[y, choose]
+    softened = cv2.GaussianBlur(canvas, (5, 1), 0)
+    canvas[holes] = softened[holes]
+    return canvas
+
+
+def pack_views(
+    views: list[np.ndarray],
+    columns: int,
+    rows: int,
+    tile_width: int,
+    tile_height: int,
+    canvas_width: int,
+    canvas_height: int,
+) -> np.ndarray:
+    """Store views in the order invertViews false reads.
+
+    View 0 is the leftmost view and sits in the bottom-left tile. The sequence then
+    runs left to right and bottom to top, so the last view is the top-right tile.
+    """
+
+    canvas = np.zeros((canvas_height, canvas_width, 3), dtype=np.uint8)
+    count = columns * rows
+    chosen = views[:count]
+    for index, view in enumerate(chosen):
+        column = index % columns
+        row_from_bottom = index // columns
+        tile = view
+        if (view.shape[1], view.shape[0]) != (tile_width, tile_height):
+            tile = resize_to(view, tile_width, tile_height)
+        x = column * tile_width
+        y = canvas_height - (row_from_bottom + 1) * tile_height
+        if y < 0 or x + tile_width > canvas_width:
+            continue
+        canvas[y : y + tile_height, x : x + tile_width] = tile
+    return canvas
+
+
+def write_thumbnail(source_rgb: np.ndarray, photo: Photo, destination: Path) -> None:
+    placement = frame_placement(
+        source_rgb.shape[1],
+        source_rgb.shape[0],
+        photo.fit_mode,
+        photo.pan_x,
+        photo.pan_y,
+        photo.zoom,
+        180,
+        330,
+    )
+    framed = paint_frame(source_rgb, placement, 180, 330)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(framed, mode="RGB").save(destination, format="JPEG", quality=80)

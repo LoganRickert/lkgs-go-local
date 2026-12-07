@@ -1,0 +1,12 @@
+.cursor/
+.claude/
+.git/
+.venv/
+venv/
+**/__pycache__/
+**/*.pyc
+node_modules/
+client/dist/
+data/
+vr180-quilt/rootfs-unpacked/
+**/.pytest_cache/

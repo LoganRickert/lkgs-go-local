@@ -1,0 +1,288 @@
+export class AuthError extends Error {
+  constructor() {
+    super("Passphrase required");
+  }
+}
+
+export type Layer = {
+  id?: number;
+  kind: "rect" | "text";
+  text: string;
+  color: string;
+  opacity: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  font_size: number;
+  font: string;
+  bold: boolean;
+  italic: boolean;
+  align: "left" | "center" | "right";
+  radius: number;
+  rotation: number;
+  depth: number;
+  blend: boolean;
+  sliced: boolean;
+  enabled: boolean;
+};
+
+export type Photo = {
+  id: number;
+  title: string;
+  description: string;
+  tags: string[];
+  media_type: string;
+  source_sha256: string;
+  settings_hash: string;
+  unique_on_device: boolean;
+  device_basename: string | null;
+  fit_mode: "cover" | "width";
+  pan_x: number;
+  pan_y: number;
+  zoom: number;
+  focus: number;
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  warmth: number;
+  tint: number;
+  hue: number;
+  depth_scale: number;
+  suggested_depth_scale: number;
+  output_format: string | null;
+  image_width: number;
+  image_height: number;
+  depth_status: string;
+  has_quilt: boolean;
+  queue_position: number | null;
+  created_at: string;
+  portrait_url: string | null;
+  depth_url: string | null;
+  thumb_url: string | null;
+  layers: Layer[];
+  playlist_ids: number[];
+  duplicate_of: number | null;
+};
+
+export type Device = {
+  id: number;
+  serial: string | null;
+  ip: string;
+  label: string;
+  manual: boolean;
+  online: boolean;
+  first_seen: string | null;
+  last_seen: string | null;
+  last_offline_at: string | null;
+  last_playlist_id: number | null;
+  last_playlist_name: string | null;
+  solo_photo_title: string | null;
+  last_diagnostics_at: string | null;
+  diagnostics: Record<string, { ok?: boolean; ack?: number; val?: unknown; error?: string }> | null;
+  activity?: {
+    id: number;
+    kind: string;
+    created_at: string;
+    payload: {
+      names?: string[];
+      failed?: string[];
+      command?: string;
+      ok?: boolean;
+      error?: string;
+      ip?: string;
+    };
+  }[];
+};
+
+export type PlaylistItem = {
+  id: number;
+  photo_id: number;
+  position: number;
+  duration_ms: number | null;
+  transition: string | null;
+  transition_duration_ms: number | null;
+  photo: Photo | null;
+};
+
+export type PlaylistCover = {
+  title: string;
+  thumb_url: string | null;
+};
+
+export type Playlist = {
+  id: number;
+  name: string;
+  duration_ms: number;
+  transition: string;
+  transition_duration_ms: number;
+  count: number;
+  created_at?: string;
+  covers?: PlaylistCover[];
+  items?: PlaylistItem[];
+};
+
+export type Job = {
+  id: number;
+  kind: string;
+  status: string;
+  photo_id: number | null;
+  playlist_id: number | null;
+  device_id: number | null;
+  message: string;
+  error: string;
+};
+
+export type Settings = {
+  output_preset: "4k" | "3k" | "2k" | "1k";
+  image_format: "jpg" | "png";
+  jpeg_quality: number;
+  discovery_interval_seconds: number;
+  advertise_host: string;
+  upload_max_bytes: number;
+  depth_model: "small" | "base" | "large";
+  default_depth: number;
+  passphrase_enabled: boolean;
+};
+
+function responseDetail(raw: string, fallback: string): string {
+  try {
+    const body = JSON.parse(raw) as { detail?: unknown };
+    if (typeof body.detail === "string" && body.detail) return body.detail;
+  } catch {
+    /* keep the status text */
+  }
+  return fallback || "Request failed";
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const response = await fetch(path, { ...init, headers, credentials: "include" });
+  if (response.status === 401) {
+    throw new AuthError();
+  }
+  if (!response.ok) {
+    throw new Error(responseDetail(await response.text(), response.statusText));
+  }
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  const type = response.headers.get("content-type") || "";
+  if (type.includes("application/json")) {
+    return response.json() as Promise<T>;
+  }
+  return response as unknown as T;
+}
+
+export const api = {
+  session: () => request<{ passphrase_enabled: boolean }>("/api/session"),
+  login: (passphrase: string) =>
+    request<{ ok: boolean }>("/api/session", { method: "POST", body: JSON.stringify({ passphrase }) }),
+  devices: () => request<Device[]>("/api/devices"),
+  scan: () => request<Device[]>("/api/devices/scan", { method: "POST" }),
+  addDevice: (ip: string, label: string) =>
+    request<Device>("/api/devices", { method: "POST", body: JSON.stringify({ ip, label: label || null }) }),
+  device: (id: number) => request<Device>(`/api/devices/${id}`),
+  diagnostics: (id: number) => request<Device>(`/api/devices/${id}/diagnostics`, { method: "POST" }),
+  info: (id: number) => request<{ ok: boolean }>(`/api/devices/${id}/info`, { method: "POST", body: JSON.stringify({ confirm: true }) }),
+  reboot: (id: number) => request<{ ok: boolean }>(`/api/devices/${id}/reboot`, { method: "POST", body: JSON.stringify({ confirm: true }) }),
+  playback: (id: number, command: string, index = 0) =>
+    request(`/api/devices/${id}/playback`, { method: "POST", body: JSON.stringify({ command, index }) }),
+  photos: (params: URLSearchParams) => request<Photo[]>(`/api/photos?${params.toString()}`),
+  photoPage: async (params: URLSearchParams) => {
+    const response = await fetch(`/api/photos?${params.toString()}`, { credentials: "include" });
+    if (response.status === 401) throw new AuthError();
+    if (!response.ok) throw new Error(responseDetail(await response.text(), response.statusText));
+    const photos = (await response.json()) as Photo[];
+    const total = Number(response.headers.get("X-Total-Count") || photos.length);
+    return { photos, total };
+  },
+  photo: (id: number) => request<Photo>(`/api/photos/${id}`),
+  savePhoto: (id: number, body: unknown) => request<Photo>(`/api/photos/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deletePhoto: (id: number) => request<{ ok: boolean }>(`/api/photos/${id}`, { method: "DELETE" }),
+  uploadPhoto: (file: File, onProgress?: (loaded: number, total: number) => void) =>
+    new Promise<Photo>((resolve, reject) => {
+      const data = new FormData();
+      data.append("files", file);
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/photos");
+      xhr.withCredentials = true;
+      xhr.upload.onprogress = (event) => {
+        const total = event.lengthComputable ? event.total : file.size;
+        onProgress?.(event.loaded, total || file.size || 1);
+      };
+      xhr.onload = () => {
+        if (xhr.status === 401) {
+          reject(new AuthError());
+          return;
+        }
+        if (xhr.status < 200 || xhr.status >= 300) {
+          reject(new Error(responseDetail(xhr.responseText, xhr.statusText)));
+          return;
+        }
+        try {
+          const rows = JSON.parse(xhr.responseText) as Photo[];
+          if (!rows[0]) reject(new Error("No photo was uploaded"));
+          else resolve(rows[0]);
+        } catch {
+          reject(new Error("Upload failed"));
+        }
+      };
+      xhr.onerror = () => reject(new Error("Upload failed"));
+      xhr.send(data);
+    }),
+  uploadQuilt: (image: File, sidecar: File | null) => {
+    const data = new FormData();
+    data.append("image", image);
+    if (sidecar) data.append("sidecar", sidecar);
+    return request<Photo>("/api/photos/quilt", { method: "POST", body: data });
+  },
+  render: (id: number) => request<{ job_id: number }>(`/api/photos/${id}/render`, { method: "POST" }),
+  retry: (id: number) => request<{ job_id: number }>(`/api/photos/${id}/retry`, { method: "POST" }),
+  syncPhoto: (id: number, deviceId: number) =>
+    request<{ job_id: number }>(`/api/photos/${id}/sync`, { method: "POST", body: JSON.stringify({ device_id: deviceId }) }),
+  displayPhoto: (id: number, deviceId: number, syncDisplay = false) =>
+    request<{ job_id: number }>(`/api/photos/${id}/display`, {
+      method: "POST",
+      body: JSON.stringify({ device_id: deviceId, sync_display: syncDisplay }),
+    }),
+  pushPhoto: (id: number) => request<{ job_ids: number[] }>(`/api/photos/${id}/push`, { method: "POST" }),
+  job: (id: number) =>
+    request<{ id: number; status: string; error: string; message: string }>(`/api/jobs/${id}`, { cache: "no-store" }),
+  cancelJob: (id: number) =>
+    request<{ id: number; status: string; error: string; message: string }>(`/api/jobs/${id}/cancel`, {
+      method: "POST",
+      cache: "no-store",
+    }),
+  playlists: () => request<Playlist[]>("/api/playlists"),
+  playlist: (id: number) => request<Playlist>(`/api/playlists/${id}`),
+  createPlaylist: (body: unknown) => request<Playlist>("/api/playlists", { method: "POST", body: JSON.stringify(body) }),
+  savePlaylist: (id: number, body: unknown) =>
+    request<Playlist>(`/api/playlists/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deletePlaylist: (id: number) => request<{ ok: boolean }>(`/api/playlists/${id}`, { method: "DELETE" }),
+  setItems: (id: number, items: unknown[]) =>
+    request<Playlist>(`/api/playlists/${id}/items`, { method: "PUT", body: JSON.stringify({ items }) }),
+  addPlaylistPhotos: (id: number, photoIds: number[]) =>
+    request<Playlist>(`/api/playlists/${id}/photos`, { method: "POST", body: JSON.stringify({ photo_ids: photoIds }) }),
+  publish: (id: number, deviceId: number, sync: boolean) =>
+    request<{ job_id: number }>(`/api/playlists/${id}/publish`, {
+      method: "POST",
+      body: JSON.stringify({ device_id: deviceId, sync }),
+    }),
+  importPlaylist: (file: File) => {
+    const data = new FormData();
+    data.append("file", file);
+    return request<{ playlist_id: number; linked: number; created: number; missing: string[] }>("/api/playlists/import", {
+      method: "POST",
+      body: data,
+    });
+  },
+  jobs: (active = false) => request<Job[]>(`/api/jobs?active=${active ? "true" : "false"}`),
+  settings: () => request<Settings>("/api/settings"),
+  saveSettings: (body: unknown) => request<Settings>("/api/settings", { method: "PUT", body: JSON.stringify(body) }),
+};
+
+export const TRANSITIONS = ["HardCut", "Fade", "LumaFade", "GradientFade", "PageCurl"] as const;
