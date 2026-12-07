@@ -154,7 +154,7 @@ export function SettingsPage() {
           </select>
         </label>
         <label>
-          Default Depth
+          Default Photo Depth
           <input
             type="number"
             min={0}
@@ -162,6 +162,17 @@ export function SettingsPage() {
             step={0.1}
             value={settings.default_depth ?? 75}
             onChange={(event) => setSettings({ ...settings, default_depth: Number(event.target.value) })}
+          />
+        </label>
+        <label>
+          Default Video Depth
+          <input
+            type="number"
+            min={0}
+            max={200}
+            step={0.1}
+            value={settings.default_video_depth ?? 40}
+            onChange={(event) => setSettings({ ...settings, default_video_depth: Number(event.target.value) })}
           />
         </label>
         <label>

@@ -66,7 +66,7 @@ Depth scale is a multiplier, the same idea as the video pipeline:
 shaped = (depth - focus) * depth_scale
 ```
 
-It does not stop at 1. A scale around 2 to 4 is a normal amount of depth on video, where disparity is already in pixels. A normalized still-photo map often needs a larger scale to put about 2 pixels of shift between neighboring views. A new photo starts at Default Depth in Settings, which is 75 until you change it. The slider runs up to 200. The 3D preview relief is gentler than the quilt shift. A depth of 200 moves that mesh about as far as a depth of 25 used to.
+It does not stop at 1. A scale around 2 to 4 is a normal amount of depth on video, where disparity is already in pixels. A normalized still-photo map often needs a larger scale to put about 2 pixels of shift between neighboring views. A new photo starts at Default Photo Depth in Settings, which is 75 until you change it. A new video starts at Default Video Depth, which is 40 until you change it. The slider runs up to 200. The 3D preview relief is gentler than the quilt shift. A depth of 200 moves that mesh about as far as a depth of 25 used to.
 
 Each view is a horizontal shift of `shaped` from the left eye to the right eye. Near pixels cover far pixels. A side view can move the picture by about the depth scale, in pixels. When the original photo still has pixels to the left or right of the framed crop, those pixels and their depth are sampled too, so the side view can bring them in instead of cutting the edge off. The straight-on view stays the framed photo. The browser preview does not show this quilt. It shows the cropped photo with the depth map as a relief. The editor controls are in [editor.md](editor.md).
 

@@ -80,7 +80,7 @@ You can also adjust the color or add text and boxes. For example, to tuck a capt
 
 ![A text layer, with rotation, opacity, depth, and Sliced In.](screenshots/lkgs-edit-edit-layers.jpg)
 
-New photos start at a depth of 75. If you find yourself turning it down on every shot, change **Default Depth** in **Settings**. It won't change photos you've already edited. The default output is a 4k JPEG at quality 70; you can also choose a smaller quilt or save as PNG.
+New photos start at a depth of 75. New videos start at 40. Change **Default Photo Depth** or **Default Video Depth** in **Settings** if you want a different starting point. It won't change photos or videos you've already edited. The default output is a 4k JPEG at quality 70; you can also choose a smaller quilt or save as PNG.
 
 ### Playlists
 

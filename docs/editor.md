@@ -10,7 +10,7 @@ Fit to Screen and Fit to Width are described with the tile in [quilts.md](quilts
 
 ## Focus and Depth
 
-Focus is where the depth map sits on the glass, from 0 (far) to 1 (near). Depth is the scale in [quilts.md](quilts.md). The slider runs from 0 to 200. A new photo starts at Default Depth from Settings, which is 75 until you change it. A layer is sharp when its depth matches the focus.
+Focus is where the depth map sits on the glass, from 0 (far) to 1 (near). Depth is the scale in [quilts.md](quilts.md). The slider runs from 0 to 200. A new photo starts at Default Photo Depth from Settings, which is 75 until you change it. A new video starts at Default Video Depth, which is 40 until you change it. A layer is sharp when its depth matches the focus.
 
 ## Adjustments
 

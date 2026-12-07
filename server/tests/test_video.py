@@ -33,6 +33,7 @@ def test_video_settings_default_to_2k_and_accept_4k():
     assert body["video_preset"] == "2k"
     assert body["video_crf"] == 23
     assert body["video_fps"] == 24
+    assert body["default_video_depth"] == 40
     assert body["video_storage_bytes"] == 10 * 1024 * 1024 * 1024
     saved = client.put("/api/settings", json={"video_preset": "4k", "video_crf": 18, "video_fps": 12})
     assert saved.status_code == 200, saved.text

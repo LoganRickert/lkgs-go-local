@@ -322,7 +322,7 @@ def _run_video_still(session: Session, settings: Settings, job: Job, photo: Phot
     photo.depth_path = str(depth_path)
     photo.image_width = int(rgb.shape[1])
     photo.image_height = int(rgb.shape[0])
-    scale = float(get_value(session, "default_depth"))
+    scale = float(get_value(session, "default_video_depth"))
     # The first frame picks a focus and depth. Later saves keep what the user set.
     if not already_framed:
         photo.focus = subject_focus(depth)

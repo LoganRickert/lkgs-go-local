@@ -20,6 +20,7 @@ DEFAULTS: dict[str, Any] = {
     "upload_max_bytes": 512 * 1024 * 1024,
     "depth_model": "small",
     "default_depth": 75.0,
+    "default_video_depth": 40.0,
     "video_preset": "2k",
     "video_crf": 23,
     "video_fps": 24,
@@ -75,6 +76,7 @@ def public_settings(values: dict[str, Any] | None = None) -> dict[str, Any]:
         "upload_max_bytes": int(source["upload_max_bytes"]),
         "depth_model": source["depth_model"],
         "default_depth": float(source["default_depth"]),
+        "default_video_depth": float(source["default_video_depth"]),
         "video_preset": source["video_preset"],
         "video_crf": int(source["video_crf"]),
         "video_fps": int(source["video_fps"]),
@@ -159,10 +161,11 @@ def _validate(key: str, value: Any, current: dict[str, Any]) -> Any:
         if value not in MODEL_IDS:
             raise ValueError("depth model must be small, base, or large")
         return value
-    if key == "default_depth":
+    if key in {"default_depth", "default_video_depth"}:
         number = float(value)
         if number < 0 or number > 200:
-            raise ValueError("Default Depth must be from 0 to 200")
+            label = "Default Video Depth" if key == "default_video_depth" else "Default Photo Depth"
+            raise ValueError(f"{label} must be from 0 to 200")
         return number
     if key == "advertise_host":
         return str(value or "").strip()

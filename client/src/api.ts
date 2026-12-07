@@ -147,6 +147,7 @@ export type Settings = {
   upload_max_bytes: number;
   depth_model: "small" | "base" | "large";
   default_depth: number;
+  default_video_depth: number;
   video_preset: "4k" | "3k" | "2k" | "1k";
   video_crf: number;
   video_fps: number;
@@ -289,8 +290,7 @@ export const api = {
       body: JSON.stringify({ device_id: deviceId, sync_display: syncDisplay }),
     }),
   pushPhoto: (id: number) => request<{ job_ids: number[] }>(`/api/photos/${id}/push`, { method: "POST" }),
-  job: (id: number) =>
-    request<{ id: number; status: string; error: string; message: string }>(`/api/jobs/${id}`, { cache: "no-store" }),
+  job: (id: number) => request<Job>(`/api/jobs/${id}`, { cache: "no-store" }),
   cancelJob: (id: number) =>
     request<{ id: number; status: string; error: string; message: string }>(`/api/jobs/${id}/cancel`, {
       method: "POST",
