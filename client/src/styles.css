@@ -136,6 +136,7 @@ h2 label:not(.checks) {
   letter-spacing: -0.02em;
   margin: 0 0 0.85rem;
 }
+.page h1.editor-heading { margin: 0; }
 .spread > h1 { margin: 0; }
 .page h2, .panel h2, .card h2 {
   font-size: 1rem;
@@ -857,13 +858,19 @@ button[aria-busy="true"]:disabled { cursor: progress; opacity: 1; }
 }
 
 .editor { display: grid; gap: 0.75rem; }
+.editor-stage {
+  /* 2px keeps the canvas at 300px after the stage border. */
+  --frame-min: calc(300px * 372 / 682 + 2px);
+  width: min(100%, max(var(--frame-min), calc((100dvh - var(--nav) - 9rem) * 372 / 682)));
+  margin: 0 auto;
+}
 @media (min-width: 960px) {
   .editor { grid-template-columns: minmax(280px, 400px) minmax(0, 1fr); align-items: start; }
-  .editor-stage { position: sticky; top: 72px; }
-}
-.editor-stage {
-  width: min(100%, calc((100dvh - var(--nav) - 16rem) * 372 / 682));
-  margin: 0 auto;
+  .editor-stage {
+    position: sticky;
+    top: 72px;
+    width: min(100%, max(var(--frame-min), calc((100dvh - 57px - 1.15rem - var(--nav) - 40px - 1.5rem) * 372 / 682)));
+  }
 }
 .stage {
   width: 100%;

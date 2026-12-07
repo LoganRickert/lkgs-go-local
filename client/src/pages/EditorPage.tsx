@@ -1,4 +1,4 @@
-import { Box, Download, Image as ImageIcon, Loader2, Maximize, Monitor, MoveHorizontal, Save } from "lucide-react";
+import { Box, Download, Image as ImageIcon, Loader2, Maximize, Monitor, MoveHorizontal, RotateCcw, RotateCw, Save } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, type Layer, type Photo, type Playlist } from "../api";
@@ -45,7 +45,7 @@ export function EditorPage() {
   const [showFocus, setShowFocus] = useState(true);
   const [activeLayer, setActiveLayer] = useState<number | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"" | "save" | "display" | "sync">("");
+  const [busy, setBusy] = useState<"" | "save" | "display" | "sync" | "rotate">("");
   const [syncDisplay, setSyncDisplay] = useState(false);
   const [sendOpen, setSendOpen] = useState(false);
   const [phase, setPhase] = useState("");
@@ -208,6 +208,29 @@ export function EditorPage() {
     }
   }
 
+  async function onRotate(direction: "cw" | "ccw") {
+    setBusy("rotate");
+    setError("");
+    setPhase(direction === "cw" ? "Rotating Right" : "Rotating Left");
+    setStatus(direction === "cw" ? "Rotating Right" : "Rotating Left");
+    try {
+      if (body) await api.savePhoto(id, body);
+      const saved = await api.rotatePhoto(id, direction);
+      setImage(null);
+      setDepth(null);
+      setShow3d(false);
+      setPhoto(saved);
+      setStatus(direction === "cw" ? "Rotated Right" : "Rotated Left");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Rotate failed";
+      setError(message);
+      setStatus(message);
+    } finally {
+      setBusy("");
+      setPhase("");
+    }
+  }
+
   async function onSync() {
     setBusy("sync");
     setError("");
@@ -237,7 +260,6 @@ export function EditorPage() {
 
   return (
     <>
-      <h1>{photo.title || "Edit Photo"}</h1>
       <div className="editor">
         {uploadedQuilt ? (
           <div className="editor-stage">
@@ -301,6 +323,7 @@ export function EditorPage() {
         </div>
         )}
         <div className="page-stack">
+          <h1 className="editor-heading">{photo.title || "Edit Photo"}</h1>
           <section className="panel" aria-labelledby="output-heading">
             <h2 id="output-heading">Output</h2>
             <div className="page-stack">
@@ -367,7 +390,7 @@ export function EditorPage() {
                   </div>
                 </div>
               )}
-              {(busy === "save" || busy === "display" || busy === "sync") && phase && (
+              {(busy === "save" || busy === "display" || busy === "sync" || busy === "rotate") && phase && (
                 <div className="working-row">
                   <p className="notice working" role="status">
                     <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />
@@ -400,6 +423,30 @@ export function EditorPage() {
           {!uploadedQuilt && <section className="panel" aria-labelledby="framing-heading">
             <h2 id="framing-heading">Framing</h2>
             <div className="fields">
+              <div className="actions">
+                <button
+                  type="button"
+                  className="secondary"
+                  title="Turn the photo left. Depth runs again."
+                  onClick={() => onRotate("ccw")}
+                  disabled={busy !== ""}
+                  aria-busy={busy === "rotate"}
+                >
+                  <RotateCcw size={18} strokeWidth={1.75} aria-hidden="true" />
+                  Rotate Left
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  title="Turn the photo right. Depth runs again."
+                  onClick={() => onRotate("cw")}
+                  disabled={busy !== ""}
+                  aria-busy={busy === "rotate"}
+                >
+                  <RotateCw size={18} strokeWidth={1.75} aria-hidden="true" />
+                  Rotate Right
+                </button>
+              </div>
               <label>
                 <span className="label-row"><span>Size</span><span className="muted">{Math.max(photo.zoom, 1).toFixed(2)}</span></span>
                 <input type="range" min={1} max={4} step={0.05} value={Math.max(photo.zoom, 1)} onChange={(event) => update({ zoom: Number(event.target.value) })} />

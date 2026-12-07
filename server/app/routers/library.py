@@ -19,7 +19,19 @@ from app.serialize import photo_out
 from app.services.fonts import known_font
 from app.services.hashing import sha256_bytes
 from app.services.jobs import enqueue
-from app.services.library_store import normalize_image, photo_dir, refresh_hash, tags_text, write_preview
+from app.services.library_store import (
+    bake_source_orientation,
+    clear_derived,
+    normalize_image,
+    orient_upload,
+    photo_dir,
+    refresh_display,
+    refresh_hash,
+    tags_text,
+    turn_layers,
+    turn_source,
+    write_preview,
+)
 
 router = APIRouter(prefix="/api/photos")
 
@@ -73,6 +85,10 @@ class SyncBody(BaseModel):
     sync_display: bool = False
 
 
+class RotateIn(BaseModel):
+    direction: str = "cw"
+
+
 @router.get("")
 def list_photos(
     response: Response,
@@ -104,7 +120,10 @@ def list_photos(
     response.headers["X-Total-Count"] = str(int(total or 0))
     if limit > 0:
         stmt = stmt.offset(max(offset, 0)).limit(limit)
-    return [photo_out(session, photo) for photo in session.scalars(stmt).all()]
+    photos = list(session.scalars(stmt).all())
+    for photo in photos:
+        _settle_orientation(session, photo)
+    return [photo_out(session, photo) for photo in photos]
 
 
 @router.post("")
@@ -159,6 +178,10 @@ async def upload_quilt(
     suffix = Path(image.filename or "quilt.png").suffix.lower()
     if suffix not in {".jpg", ".jpeg", ".png"}:
         raise HTTPException(status_code=400, detail="A quilt is a JPEG or PNG")
+    try:
+        raw, suffix = orient_upload(raw, suffix)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="That file is not an image") from exc
     photo = Photo(
         title=Path(image.filename or "Quilt").stem,
         source_sha256=sha256_bytes(raw),
@@ -200,7 +223,36 @@ async def upload_quilt(
 
 @router.get("/{photo_id}")
 def get_photo(photo_id: int, session: Session = Depends(require_auth)) -> dict:
-    return photo_out(session, _photo(session, photo_id))
+    photo = _photo(session, photo_id)
+    _settle_orientation(session, photo)
+    return photo_out(session, photo)
+
+
+@router.post("/{photo_id}/rotate")
+def rotate_photo(
+    photo_id: int,
+    body: RotateIn,
+    session: Session = Depends(require_auth),
+) -> dict:
+    photo = _photo(session, photo_id)
+    if photo.media_type != "photo":
+        raise HTTPException(status_code=400, detail="An uploaded quilt stays in the order it was built")
+    if body.direction not in {"cw", "ccw"}:
+        raise HTTPException(status_code=400, detail="Direction must be cw or ccw")
+    if not photo.source_path or not Path(photo.source_path).is_file():
+        raise HTTPException(status_code=404, detail="Photo file is missing")
+    try:
+        turn_source(photo, body.direction)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="That photo could not be rotated") from exc
+    turn_layers(photo, body.direction)
+    photo.pan_x = 0.0
+    photo.pan_y = 0.0
+    refresh_display(photo)
+    clear_derived(photo)
+    refresh_hash(photo)
+    _queue_depth(session, photo)
+    return photo_out(session, photo)
 
 
 @router.patch("/{photo_id}")
@@ -451,6 +503,25 @@ def _assign_playlists(session: Session, photo: Photo, playlist_ids: list[int]) -
             continue
         positions = [item.position for item in playlist.items]
         session.add(PlaylistItem(playlist_id=playlist_id, photo_id=photo.id, position=(max(positions) + 1 if positions else 0)))
+
+
+def _settle_orientation(session: Session, photo: Photo) -> None:
+    if not bake_source_orientation(photo):
+        return
+    refresh_display(photo)
+    clear_derived(photo)
+    refresh_hash(photo)
+    _queue_depth(session, photo)
+
+
+def _queue_depth(session: Session, photo: Photo) -> None:
+    active = session.scalar(
+        select(Job).where(Job.photo_id == photo.id, Job.kind == "depth", Job.status.in_(("queued", "running")))
+    )
+    photo.depth_status = "queued"
+    if active is not None and active.status == "queued":
+        return
+    enqueue(session, "depth", photo_id=photo.id, message="Queued")
 
 
 def _span(value: float) -> float:

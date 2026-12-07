@@ -175,8 +175,11 @@ def _run_depth(session: Session, settings: Settings, job: Job, estimator) -> Non
     photo.depth_status = "running"
     session.commit()
     from app.services.depth import prepare_rgb
+    from app.services.library_store import bake_source_orientation
     from app.services.settings_store import get_value
 
+    if bake_source_orientation(photo):
+        session.commit()
     rgb = prepare_rgb(photo.source_path)
     if estimator is None:
         from app.services.depth import estimate

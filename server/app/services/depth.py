@@ -80,7 +80,9 @@ def _load(model_name: str, cache_dir: Path):
 
 
 def prepare_rgb(path: str, max_side: int = 960) -> np.ndarray:
-    image = Image.open(path).convert("RGB")
+    from app.services.library_store import upright
+
+    image = upright(Image.open(path)).convert("RGB")
     width, height = image.size
     scale = max_side / max(width, height, 1)
     if scale < 1:

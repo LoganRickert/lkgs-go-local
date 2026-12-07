@@ -68,7 +68,7 @@ def test_playlist_json_import_links_a_photo_and_lists_covers():
     assert imported.json()["linked"] == 1
     listed = client.get("/api/playlists")
     match = next(row for row in listed.json() if row["id"] == imported.json()["playlist_id"])
-    assert match["covers"][0]["thumb_url"] is None or match["covers"][0]["thumb_url"].endswith("/thumb")
+    assert match["covers"][0]["thumb_url"] is None or "/thumb" in match["covers"][0]["thumb_url"]
     assert match["count"] == 1
 
 
@@ -779,3 +779,132 @@ def test_depth_job_cannot_be_cancelled():
     session.execute(update(Job).where(Job.id == job_id).values(status="done"))
     session.commit()
     session.close()
+
+
+def _half_red() -> Image.Image:
+    from PIL import ImageDraw
+
+    image = Image.new("RGB", (40, 20), (0, 0, 255))
+    ImageDraw.Draw(image).rectangle((0, 0, 19, 19), fill=(255, 0, 0))
+    return image
+
+
+def test_upload_applies_the_camera_orientation():
+    app = create_app()
+    client = TestClient(app)
+    image = _half_red()
+    exif = image.getexif()
+    exif[0x0112] = 6
+    raw = io.BytesIO()
+    image.save(raw, format="JPEG", exif=exif, quality=95)
+    response = client.post("/api/photos", files=[("files", ("IMG_0001.jpg", raw.getvalue(), "image/jpeg"))])
+    assert response.status_code == 200, response.text
+    body = response.json()[0]
+    assert body["image_width"] == 20
+    assert body["image_height"] == 40
+    stored = Image.open(app.state.settings.library_dir / str(body["id"]) / "source.jpg")
+    assert stored.size == (20, 40)
+    assert stored.getexif().get(0x0112) in {None, 1}
+    assert stored.getpixel((10, 5))[0] > 200
+    assert stored.getpixel((10, 30))[2] > 200
+
+
+def test_heif_original_orientation_is_applied():
+    from app.services.library_store import upright
+
+    image = _half_red()
+    image.info["original_orientation"] = 6
+    exif = image.getexif()
+    exif[0x0112] = 1
+    turned = upright(image)
+    assert turned.size == (20, 40)
+    assert turned.getpixel((10, 5)) == (255, 0, 0)
+    assert turned.info.get("original_orientation") is None
+
+
+def test_saved_photo_with_an_orientation_tag_is_straightened_on_read():
+    from sqlalchemy import select, update
+
+    from app.models import Job, Photo
+
+    app = create_app()
+    client = TestClient(app)
+    uploaded = client.post("/api/photos", files=[("files", ("plain.png", _png(), "image/png"))])
+    assert uploaded.status_code == 200, uploaded.text
+    photo_id = uploaded.json()[0]["id"]
+    source = app.state.settings.library_dir / str(photo_id) / "source.png"
+    image = _half_red()
+    exif = image.getexif()
+    exif[0x0112] = 6
+    image.save(source, format="PNG", exif=exif)
+
+    session = app.state.session_factory()
+    session.execute(update(Photo).where(Photo.id == photo_id).values(depth_status="done"))
+    session.execute(update(Job).where(Job.photo_id == photo_id).values(status="done"))
+    session.commit()
+    session.close()
+
+    body = client.get(f"/api/photos/{photo_id}")
+    assert body.status_code == 200, body.text
+    photo = body.json()
+    assert photo["image_width"] == 20
+    assert photo["image_height"] == 40
+    assert photo["depth_status"] == "queued"
+    stored = Image.open(source)
+    assert stored.size == (20, 40)
+    assert stored.getexif().get(0x0112) in {None, 1}
+    session = app.state.session_factory()
+    queued = session.scalars(select(Job).where(Job.photo_id == photo_id, Job.kind == "depth", Job.status == "queued")).all()
+    session.close()
+    assert len(queued) == 1
+
+
+def test_rotate_turns_the_photo_and_its_layers():
+    app = create_app()
+    client = TestClient(app)
+    raw = io.BytesIO()
+    _half_red().save(raw, format="PNG")
+    uploaded = client.post("/api/photos", files=[("files", ("marked.png", raw.getvalue(), "image/png"))])
+    assert uploaded.status_code == 200, uploaded.text
+    photo_id = uploaded.json()[0]["id"]
+    saved = client.patch(
+        f"/api/photos/{photo_id}",
+        json={"layers": [{"kind": "rect", "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4, "rotation": 0}]},
+    )
+    assert saved.status_code == 200, saved.text
+
+    turned = client.post(f"/api/photos/{photo_id}/rotate", json={"direction": "cw"})
+    assert turned.status_code == 200, turned.text
+    body = turned.json()
+    assert body["image_width"] == 20
+    assert body["image_height"] == 40
+    assert body["pan_x"] == 0
+    assert body["depth_status"] == "queued"
+    layer = body["layers"][0]
+    assert round(layer["x"], 4) == 0.4
+    assert round(layer["y"], 4) == 0.1
+    assert round(layer["w"], 4) == 0.4
+    assert round(layer["h"], 4) == 0.3
+    assert layer["rotation"] == 90
+    stored = Image.open(app.state.settings.library_dir / str(photo_id) / "source.png")
+    assert stored.size == (20, 40)
+    assert stored.getpixel((10, 5)) == (255, 0, 0)
+    portrait = client.get(body["portrait_url"])
+    assert portrait.status_code == 200
+    assert Image.open(io.BytesIO(portrait.content)).size == (20, 40)
+
+    restored = client.post(f"/api/photos/{photo_id}/rotate", json={"direction": "ccw"})
+    assert restored.status_code == 200, restored.text
+    back = Image.open(app.state.settings.library_dir / str(photo_id) / "source.png")
+    assert back.size == (40, 20)
+    assert back.getpixel((5, 10)) == (255, 0, 0)
+
+    rejected = client.post(f"/api/photos/{photo_id}/rotate", json={"direction": "sideways"})
+    assert rejected.status_code == 400
+
+    sheet = io.BytesIO()
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(sheet, format="PNG")
+    quilt = client.post("/api/photos/quilt", files={"image": ("sheet.png", sheet.getvalue(), "image/png")})
+    assert quilt.status_code == 200, quilt.text
+    refused = client.post(f"/api/photos/{quilt.json()['id']}/rotate", json={"direction": "cw"})
+    assert refused.status_code == 400

@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -121,9 +122,9 @@ def photo_out(session: Session, photo: Photo, duplicate_of: int | None = None) -
             session.scalars(select(PlaylistItem.playlist_id).where(PlaylistItem.photo_id == photo.id))
         ),
         "duplicate_of": duplicate_of,
-        "portrait_url": f"/api/photos/{photo.id}/portrait" if photo.portrait_path else None,
-        "depth_url": f"/api/photos/{photo.id}/depth" if photo.depth_path else None,
-        "thumb_url": f"/api/photos/{photo.id}/thumb" if photo.thumb_path else None,
+        "portrait_url": _media_url(photo.id, "portrait", photo.portrait_path),
+        "depth_url": _media_url(photo.id, "depth", photo.depth_path),
+        "thumb_url": _media_url(photo.id, "thumb", photo.thumb_path),
     }
 
 
@@ -145,8 +146,18 @@ def playlist_out(session: Session, playlist: Playlist, with_items: bool = False)
 
 def _cover(item: PlaylistItem) -> dict:
     photo = item.photo
-    thumb = f"/api/photos/{photo.id}/thumb" if photo is not None and photo.thumb_path else None
+    thumb = _media_url(photo.id, "thumb", photo.thumb_path) if photo is not None else None
     return {"title": photo.title if photo is not None else "Photo", "thumb_url": thumb}
+
+
+def _media_url(photo_id: int, kind: str, path: str | None) -> str | None:
+    if not path:
+        return None
+    try:
+        token = Path(path).stat().st_mtime_ns
+    except OSError:
+        token = 0
+    return f"/api/photos/{photo_id}/{kind}?v={token}"
 
 
 def item_out(session: Session, item: PlaylistItem) -> dict:

@@ -240,6 +240,8 @@ export const api = {
     if (sidecar) data.append("sidecar", sidecar);
     return request<Photo>("/api/photos/quilt", { method: "POST", body: data });
   },
+  rotatePhoto: (id: number, direction: "cw" | "ccw") =>
+    request<Photo>(`/api/photos/${id}/rotate`, { method: "POST", body: JSON.stringify({ direction }) }),
   render: (id: number) => request<{ job_id: number }>(`/api/photos/${id}/render`, { method: "POST" }),
   retry: (id: number) => request<{ job_id: number }>(`/api/photos/${id}/retry`, { method: "POST" }),
   syncPhoto: (id: number, deviceId: number) =>

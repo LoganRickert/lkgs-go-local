@@ -17,6 +17,7 @@ dist/
 *.tsbuildinfo
 
 data/
+data-dev/
 nginx.conf
 *.sqlite
 *.sqlite3
