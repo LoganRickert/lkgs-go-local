@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings
 from app.db import make_session_factory
-from app.routers import devices, fonts, health, jobs, library, media, playlists, session
+from app.routers import devices, fonts, health, jobs, library, media, playlists, session, uploads
 from app.routers import settings as settings_router
 from app.services.discovery import scan
 from app.services.jobs import start_worker, stop_worker
@@ -42,7 +42,7 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def limit_body(request: Request, call_next):
         length = request.headers.get("content-length")
-        if length:
+        if length and not request.url.path.startswith("/api/uploads"):
             from app.services.settings_store import get_value
 
             session = factory()
@@ -61,6 +61,7 @@ def create_app() -> FastAPI:
     app.include_router(session.router)
     app.include_router(devices.router)
     app.include_router(library.router)
+    app.include_router(uploads.router)
     app.include_router(playlists.router)
     app.include_router(jobs.router)
     app.include_router(settings_router.router)

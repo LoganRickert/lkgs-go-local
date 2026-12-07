@@ -34,13 +34,23 @@ Text also has the string, the color, a font installed on the server, text size a
 
 Move selects a layer so it can be dragged. The handle at the bottom right resizes it. Those handles follow the rotation.
 
+## Video
+
+A video uses the same focus, depth, color, and layers as a photo. Those controls apply to every frame. Start and End are the clip, in seconds. Rotation is 0, 90, 180, or 270 degrees.
+
+The first frame is ready before the clip is rendered, so you can frame it. Save renders the whole clip. Changing the start or the rotation builds a new first frame. Focus, depth, and the end time stay as you saved them, and Save queues the clip again.
+
+Only one video renders at a time. Another video waits until it finishes. A photo can be prepared between frames, and the video then continues. The line under Output shows the frame and the time left, or that the video is waiting and its place in line. Refresh keeps that line. It does not add a second banner above Framing. Cancel Render stops a running or waiting render.
+
+Download Video is off while that video is rendering. When a new render is only waiting, Download Video saves the last finished file. The file is an mp4. A photo with a custom sidecar still downloads as a zip. How the frames are packed for the Go is in [quilts.md](quilts.md).
+
 ## Details
 
-Title, description, and tags are library fields. Unique Name on Device makes Sync Photo use its own filename, so a later sync overwrites that file instead of a shared `slot_` name. Display Photo and playlists still use the `display_` names in [getm.md](getm.md). Playlist checkboxes add or remove the photo. They do not publish by themselves.
+Title, description, and tags are library fields. Unique Name on Device makes Sync Photo or Sync Video use its own filename, so a later sync overwrites that file instead of a shared `slot_` name. Display Photo, Display Video, and playlists still use the `display_` names in [getm.md](getm.md). Playlist checkboxes add or remove the photo. They do not publish by themselves.
 
 ## Output
 
-Save and Send show an icon and a label. Download Quilt is an icon. Send opens the device list, Display Photo, Sync Photo, and Sync Display. Each button has a title that says what it does.
+Save and Send show an icon and a label. Download is an icon: Download Quilt for a photo, Download Video for a video. Send opens the device list and the buttons below. A video also shows Video Size under those buttons. It is the finished mp4, including the one a queued render will replace. Each button has a title that says what it does.
 
 Pick a device, then:
 
@@ -49,7 +59,9 @@ Pick a device, then:
 | Display Photo | One image named `display_qs11x6a0.56`, and the deck that plays it. No sidecar. |
 | Sync Display | The same image, and it sends the deck and `currentlyPlaying.json` again. |
 | Sync Photo | That photo's own filename, plus its sidecar when one exists. No deck. |
+| Display Video | One mp4 named `display_video_qs11x6a0.56.mp4`, and the deck that plays it. |
+| Sync Video | That video's own filename. No deck. |
 
-Save the photo before sending it. The quilt has to exist. Saving a photo that is already on the display, or already in the playlist that is playing, uploads only the new image.
+Save the photo or video before sending it. The quilt has to exist. Saving an item that is already on the display, or already in the playlist that is playing, uploads only the new file.
 
-Download Quilt saves the image. When the sidecar is the standard description this app writes, that file is left out. A sidecar you uploaded that differs from that description is packed with the image in a zip.
+Download Quilt saves the image. When the sidecar is the standard description this app writes, that file is left out. A sidecar you uploaded that differs from that description is packed with the image in a zip. Download Video saves the mp4 and does not pack it in a zip.

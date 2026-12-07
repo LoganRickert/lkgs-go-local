@@ -44,7 +44,9 @@ Download Playlist saves `<playlist name>.json`. Download with Photos saves a zip
 
 `duration_ms` and `transition` on an item are optional overrides. Null means the playlist default.
 
-`settings_hash` is the sha256 of the canonical settings JSON: the source hash, media type, framing, focus, adjustments, depth scale, output format, and enabled layers. Rounding is to 4 decimal places, keys are sorted, and separators have no extra space. A change to any of those fields is a different quilt.
+`settings_hash` is the sha256 of the canonical settings JSON: the source hash, media type, framing, focus, adjustments, depth scale, output format, clip start, clip end, video rotation, and enabled layers. Rounding is to 4 decimal places, except the clip times, which use 3. Keys are sorted, and separators have no extra space. A change to any of those fields is a different quilt.
+
+`media_type` is `photo`, `video`, or `quilt`.
 
 `layers` is an array. An empty array means the photo has no enabled layers. One layer looks like this:
 
@@ -90,7 +92,7 @@ photos/<source_sha256>/quilt.jpg
 photos/<source_sha256>/quilt.jpg.json
 ```
 
-The source extension follows the original file. The quilt extension follows JPEG or PNG.
+The source extension follows the original file, including `.mp4` for a video. The quilt extension follows JPEG or PNG for a photo, and `.mp4` for a rendered video.
 
 ## Matching
 

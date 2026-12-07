@@ -2,6 +2,7 @@ import { Aperture, FileImage, FileJson, FolderOpen, Image as ImageIcon, ImageDow
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, AuthError, type Photo, type Playlist } from "../api";
+import { ClipDialog, type ClipChoice } from "../components/ClipDialog";
 import { useStatus } from "../status";
 
 export function UploadPage() {
@@ -20,48 +21,70 @@ export function UploadPage() {
   const [playlistChoice, setPlaylistChoice] = useState("");
   const [pendingName, setPendingName] = useState("");
   const [draftName, setDraftName] = useState("");
+  const [clips, setClips] = useState<File[]>([]);
+  const [fps, setFps] = useState(24);
   const dialog = useRef<HTMLDialogElement>(null);
+  const pendingPhotos = useRef<File[]>([]);
 
   useEffect(() => {
     api.playlists().then(setPlaylists).catch((reason: Error) => setStatus(reason.message));
+    api.settings().then((settings) => setFps(settings.video_fps)).catch(() => undefined);
   }, [setStatus]);
 
-  async function send(files: File[]) {
-    if (!files.length || sending.current) return;
+  async function uploadAll(photos: File[], videos: ClipChoice[]) {
+    const chosen = videos.filter((clip) => clip.include);
+    const total = photos.length + chosen.length;
+    if (!total) {
+      setError("Nothing to upload");
+      setStatus("Nothing to upload");
+      return;
+    }
     sending.current = true;
-    if (inputRef.current) inputRef.current.value = "";
     setBusy(true);
     setError("");
-    const totalBytes = files.reduce((sum, file) => sum + Math.max(file.size, 1), 0);
-    let finishedBytes = 0;
-    setProgress({ done: 0, total: files.length, fraction: 0 });
-    setStatus(`Uploading 1 of ${files.length}`);
-    const photos: Photo[] = [];
+    setProgress({ done: 0, total, fraction: 0 });
+    setStatus(`Uploading 1 of ${total}`);
+    const uploaded: Photo[] = [];
     const failed: string[] = [];
-    try {
-      for (let index = 0; index < files.length; index += 1) {
-        const file = files[index];
-        setStatus(`Uploading ${index + 1} of ${files.length}`);
-        try {
-          const photo = await api.uploadPhoto(file, (loaded) => {
-            const current = Math.min(Math.max(loaded, 0), Math.max(file.size, 1));
-            setProgress({
-              done: index,
-              total: files.length,
-              fraction: Math.min(1, (finishedBytes + current) / totalBytes),
-            });
-          });
-          photos.push(photo);
-        } catch (reason) {
-          if (reason instanceof AuthError) throw reason;
-          const message = reason instanceof Error ? reason.message : "Upload failed";
-          failed.push(file.name ? `${file.name}: ${message}` : message);
-        }
-        finishedBytes += Math.max(file.size, 1);
-        setProgress({ done: index + 1, total: files.length, fraction: Math.min(1, finishedBytes / totalBytes) });
+    let finished = 0;
+    const step = async (label: string, task: () => Promise<Photo>) => {
+      setStatus(`Uploading ${finished + 1} of ${total}`);
+      try {
+        uploaded.push(await task());
+      } catch (reason) {
+        if (reason instanceof AuthError) throw reason;
+        const message = reason instanceof Error ? reason.message : "Upload failed";
+        failed.push(label ? `${label}: ${message}` : message);
       }
-      if (!photos.length) throw new Error(failed[0] || "No photo was uploaded");
-      const ids = photos.map((photo) => photo.id);
+      finished += 1;
+      setProgress({ done: finished, total, fraction: finished / total });
+    };
+    try {
+      for (const file of photos) {
+        await step(file.name, () => api.uploadPhoto(file, (loaded) => {
+          const current = Math.min(Math.max(loaded, 0), Math.max(file.size, 1));
+          setProgress({
+            done: finished,
+            total,
+            fraction: (finished + current / Math.max(file.size, 1)) / total,
+          });
+        }));
+      }
+      for (const clip of chosen) {
+        await step(clip.file.name, () => api.uploadVideo(clip.file, {
+          start: clip.start,
+          end: clip.end,
+          rotation: clip.rotation,
+        }, (loaded, size) => {
+          setProgress({
+            done: finished,
+            total,
+            fraction: (finished + loaded / Math.max(size, 1)) / total,
+          });
+        }));
+      }
+      if (!uploaded.length) throw new Error(failed[0] || "No file was uploaded");
+      const ids = uploaded.map((photo) => photo.id);
       let playlistId = playlistChoice === "new" ? 0 : Number(playlistChoice);
       if (playlistChoice === "new") {
         const title = pendingName.trim();
@@ -75,8 +98,8 @@ export function UploadPage() {
         playlistId = created.id;
       }
       if (playlistId) await api.addPlaylistPhotos(playlistId, ids);
-      if (failed.length) setStatus(`${photos.length} uploaded, ${failed.length} failed`);
-      navigate(`/editor/${photos[0].id}`);
+      if (failed.length) setStatus(`${uploaded.length} uploaded, ${failed.length} failed`);
+      navigate(`/editor/${uploaded[0].id}`);
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : "Upload failed";
       setError(failed.length ? failed.join(" ") : message);
@@ -85,6 +108,31 @@ export function UploadPage() {
       setBusy(false);
       setProgress(null);
     }
+  }
+
+  async function send(files: File[]) {
+    if (!files.length || sending.current) return;
+    if (inputRef.current) inputRef.current.value = "";
+    const photos = files.filter((file) => !isVideo(file));
+    const videos = files.filter(isVideo);
+    if (!videos.length) {
+      await uploadAll(photos, []);
+      return;
+    }
+    try {
+      const state = await api.session();
+      if (!state.video_enabled) {
+        setError("Video needs ffmpeg. Photos in this drop can still upload.");
+        if (photos.length) await uploadAll(photos, []);
+        return;
+      }
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "Upload failed";
+      setError(message);
+      return;
+    }
+    pendingPhotos.current = photos;
+    setClips(videos);
   }
 
   const sendRef = useRef(send);
@@ -167,7 +215,7 @@ export function UploadPage() {
           {busy ? <Loader2 className="spin" size={28} strokeWidth={1.75} /> : over ? <ImageDown size={28} strokeWidth={1.75} /> : <ImagePlus size={28} strokeWidth={1.75} />}
         </span>
         <h2 id="upload-photos">
-          {progress ? `Uploading ${Math.min(progress.done + 1, progress.total)} of ${progress.total}` : over ? "Release to Upload" : "Drop Photos Here"}
+          {progress ? `Uploading ${Math.min(progress.done + 1, progress.total)} of ${progress.total}` : over ? "Release to Upload" : "Drop Photos or Videos Here"}
         </h2>
         {progress && (
           <div className="upload-progress">
@@ -189,6 +237,9 @@ export function UploadPage() {
           <li><ImageIcon size={14} strokeWidth={1.75} aria-hidden="true" /> PNG</li>
           <li><Smartphone size={14} strokeWidth={1.75} aria-hidden="true" /> HEIC</li>
           <li><Aperture size={14} strokeWidth={1.75} aria-hidden="true" /> AVIF</li>
+          <li><FileImage size={14} strokeWidth={1.75} aria-hidden="true" /> MP4</li>
+          <li><FileImage size={14} strokeWidth={1.75} aria-hidden="true" /> MKV</li>
+          <li><Smartphone size={14} strokeWidth={1.75} aria-hidden="true" /> MOV</li>
         </ul>
         <button
           type="button"
@@ -196,14 +247,14 @@ export function UploadPage() {
           onClick={() => inputRef.current?.click()}
         >
           <FolderOpen size={18} strokeWidth={1.75} aria-hidden="true" />
-          Choose Photos
+          Choose Files
         </button>
         <input
           ref={inputRef}
           id="photo-files"
           className="photo-file"
           type="file"
-          accept="image/*,.heic,.heif,.hif,.avif,.jpg,.jpeg,.png,.webp,.gif,.tif,.tiff,.bmp"
+          accept="image/*,video/*,.heic,.heif,.hif,.avif,.jpg,.jpeg,.png,.webp,.gif,.tif,.tiff,.bmp,.mp4,.m4v,.mkv,.mov"
           multiple
           disabled={busy}
           tabIndex={-1}
@@ -235,6 +286,16 @@ export function UploadPage() {
           </div>
         </form>
       </dialog>
+      {clips.length > 0 && (
+        <ClipDialog
+          files={clips}
+          fps={fps}
+          onDone={(choices) => {
+            setClips([]);
+            void uploadAll(pendingPhotos.current, choices);
+          }}
+        />
+      )}
       <section className="panel" aria-labelledby="upload-quilt">
       <form
         className="fields"
@@ -274,6 +335,11 @@ export function UploadPage() {
       </div>
     </>
   );
+}
+
+function isVideo(file: File): boolean {
+  const extension = file.name.split(".").pop()?.toLowerCase() || "";
+  return ["mp4", "m4v", "mkv", "mov"].includes(extension) || file.type.startsWith("video/");
 }
 
 function clipboardImages(data: DataTransfer | null): File[] {

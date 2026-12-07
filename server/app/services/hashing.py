@@ -39,6 +39,9 @@ def settings_payload(photo: Photo, layers: list[Layer]) -> dict[str, Any]:
         "hue": round(float(getattr(photo, "hue", 0) or 0), 4),
         "depth_scale": round(float(photo.depth_scale), 4),
         "output_format": photo.output_format,
+        "clip_start": round(float(getattr(photo, "clip_start", 0) or 0), 3),
+        "clip_end": round(float(getattr(photo, "clip_end", 0) or 0), 3),
+        "video_rotation": int(getattr(photo, "video_rotation", 0) or 0),
         "layers": [
             {
                 "kind": layer.kind,

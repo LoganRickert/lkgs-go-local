@@ -1,6 +1,6 @@
 # LKGS Local
 
-LKGS Local lets you show your own photos on a Looking Glass Go without a cloud account. From a browser on your phone or computer, you can adjust the depth of a photo, send it to the display, or put together a playlist.
+LKGS Local lets you show your own photos and videos on a Looking Glass Go without a cloud account. From a browser on your phone or computer, you can adjust the depth of a photo, render a clip, send it to the display, or put together a playlist.
 
 It is designed to work with any stock Go running firmware v1.1.0.
 
@@ -24,6 +24,15 @@ Press Ctrl+C to stop it. Your photos, playlists, settings, and downloaded models
 
 The `main` tag follows the main branch. For a particular release, replace `main` with the version number. The Git tag `v1.2.3` produces the image tag `1.2.3`. The [deployment notes](docs/deployment.md) list the other tags.
 
+That image is for photos. Video needs ffmpeg, which is a second image with the same library and the same port. Stop the photo container before starting it, because both use the name `lkgs-local`.
+
+```bash
+docker run --rm --name lkgs-local --network host \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD/data:/data" \
+  ghcr.io/loganrickert/lkgs-go-local:main-ffmpeg
+```
+
 ## Advanced running with Docker
 
 To build the image from a checkout instead of pulling it, clone [the repository](https://github.com/LoganRickert/lkgs-go-local) and run the start script:
@@ -34,7 +43,7 @@ cd lkgs-go-local
 ./start-docker.sh
 ```
 
-The script builds an image named `lkgs-local` and runs it in the foreground. Press Ctrl+C to stop it. The library stays in `./data`, which Git ignores.
+The script builds an image named `lkgs-local` and runs it in the foreground. Press Ctrl+C to stop it. The library stays in `./data`, which Git ignores. `./start-docker.sh ffmpeg` builds the image with ffmpeg instead. That is the one that can render video.
 
 ## Show your first photo
 
@@ -48,6 +57,16 @@ The script builds an image named `lkgs-local` and runs it in the foreground. Pre
 ![Library. Search, tag, and sort the photos on this computer.](screenshots/lkgs-library.jpg)
 
 If you already have a quilt, use **Upload Quilt** instead of the photo drop area. It accepts a JPEG or PNG and an optional JSON sidecar, and skips depth estimation.
+
+### Videos
+
+Drop an MP4, M4V, MKV, or MOV on **Upload**. Photos in the same drop go first. A dialog asks which part of the video to keep. The server stores that clip and estimates depth for the first frame, so the editor can show focus and depth before the rest of the clip is rendered.
+
+Choose **Save** to render the clip. One video renders at a time. The status line shows the frame and how long is left. A second video waits. **Cancel Render** stops the one that is running or waiting. **Download Video** stays off while that render is running. If a new render is only waiting, download saves the last finished video as an MP4.
+
+Open **Send**, pick the Go, and choose **Display Video**. **Sync Video** sends the file without changing what is playing. **Video Size**, under those buttons, is the finished file. A playlist can mix photos and videos. See the [playlist notes](docs/playlists.md).
+
+Video needs the ffmpeg image above. On the photo image, upload tells you that and still accepts the photos in the drop.
 
 ### Editing photos
 
@@ -73,6 +92,8 @@ For photos already in your library, open **Playlists**, choose **New Playlist**,
 
 To move a playlist to another computer, choose **Download with Photos**, then **Import Playlist** on the other computer. **Download Playlist** saves a smaller JSON file for when the matching photos are already in the destination library. See the [playlist file format](docs/import-format.md) for what each export includes.
 
+A video in a playlist plays for the length of the rendered file. Photos and videos are named separately on the Go. The [playlist notes](docs/playlists.md) cover those names, the video storage limit, and what happens to an older video file left on the device.
+
 ### If the Go isn't showing your photos
 
 - **It doesn't appear on Home:** The Go and the server need to be on the same LAN for discovery. The Docker commands above use host networking so discovery broadcasts can reach the Go. If broadcasts are blocked, add the Go by IP.
@@ -80,6 +101,8 @@ To move a playlist to another computer, choose **Download with Photos**, then **
 - **An old playlist comes back:** Check the official Looking Glass app for a cloud playlist still assigned to the Go. Remove that assignment if you want the local playlist to stay active.
 
 Use the app on a trusted network. You can set a passphrase in **Settings**, but the Go's command port has no login, and the Go needs to download files from `/media/` without a password.
+
+**Video Resolution**, **Video CRF**, **Video Frame Rate**, and **Video Storage** are on that page too. Resolution defaults to 2k, CRF to 23, and frame rate to 24. Video Storage defaults to 10 GB and cannot be set below 1 GB. It caps one uploaded video and the rendered videos in one playlist. Photo uploads stay at 512 MB.
 
 ![Settings. Resolution, the address the Go downloads from, and the passphrase.](screenshots/lkgs-settings.jpg)
 
@@ -103,13 +126,13 @@ pnpm dev
 
 Open [localhost:5173](http://localhost:5173). Vite reloads your UI changes and forwards `/api` and `/media` requests to port 8000. If you're also using Docker with this checkout, set `LKGS_DATA_DIR` to a separate directory for development so the two servers don't share a library.
 
-You don't need the depth model to work on the UI or run the tests. To process new photos outside Docker, install the depth dependencies in the same virtual environment from the repository root:
+You don't need the depth model to work on the UI or run the tests. Video rendering needs `ffmpeg` and `ffprobe` on `PATH`. `LKGS_FFMPEG` and `LKGS_FFPROBE` can name other binaries. Tests that encode a clip are skipped when ffmpeg is missing. To process new photos outside Docker, install the depth dependencies in the same virtual environment from the repository root:
 
 ```bash
 .venv/bin/pip install -e "server[depth]"
 ```
 
-UI pages live in [`client/src/pages`](client/src/pages). On the server, [`routers`](server/app/routers) defines the HTTP endpoints; [`services`](server/app/services) handles depth estimation, quilt rendering, and transfers to the Go. If you're changing what appears on the display, start with the notes on [quilt layout](docs/quilts.md) and [playlist playback](docs/playlists.md). For networking changes, see [discovery and commands](docs/protocol.md) and [how the Go downloads a file](docs/getm.md).
+UI pages live in [`client/src/pages`](client/src/pages). On the server, [`routers`](server/app/routers) defines the HTTP endpoints; [`services`](server/app/services) handles depth estimation, quilt rendering, video encoding, and transfers to the Go. If you're changing what appears on the display, start with the notes on [quilt layout](docs/quilts.md) and [playlist playback](docs/playlists.md). For networking changes, see [discovery and commands](docs/protocol.md) and [how the Go downloads a file](docs/getm.md).
 
 Run these checks from the repository root:
 

@@ -70,6 +70,16 @@ def _ensure_columns(engine) -> None:
         for column in ("brightness", "contrast", "saturation", "warmth", "tint", "hue"):
             if photo_rows and column not in photo_names:
                 connection.exec_driver_sql(f"ALTER TABLE photos ADD COLUMN {column} FLOAT NOT NULL DEFAULT 0")
+        if photo_rows and "clip_start" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN clip_start FLOAT NOT NULL DEFAULT 0")
+        if photo_rows and "clip_end" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN clip_end FLOAT NOT NULL DEFAULT 0")
+        if photo_rows and "video_rotation" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN video_rotation INTEGER NOT NULL DEFAULT 0")
+        if photo_rows and "video_frame" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN video_frame INTEGER NOT NULL DEFAULT 0")
+        if photo_rows and "video_status" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN video_status VARCHAR(16) NOT NULL DEFAULT ''")
 
 
 def session_scope(factory: sessionmaker[Session]) -> Iterator[Session]:

@@ -20,6 +20,10 @@ DEFAULTS: dict[str, Any] = {
     "upload_max_bytes": 512 * 1024 * 1024,
     "depth_model": "small",
     "default_depth": 75.0,
+    "video_preset": "2k",
+    "video_crf": 23,
+    "video_fps": 24,
+    "video_storage_bytes": 10 * 1024 * 1024 * 1024,
 }
 
 MODEL_IDS = {
@@ -71,6 +75,10 @@ def public_settings(values: dict[str, Any] | None = None) -> dict[str, Any]:
         "upload_max_bytes": int(source["upload_max_bytes"]),
         "depth_model": source["depth_model"],
         "default_depth": float(source["default_depth"]),
+        "video_preset": source["video_preset"],
+        "video_crf": int(source["video_crf"]),
+        "video_fps": int(source["video_fps"]),
+        "video_storage_bytes": int(source["video_storage_bytes"]),
         "passphrase_enabled": bool(source.get("passphrase_hash")),
     }
 
@@ -111,8 +119,8 @@ def _coerce(key: str, raw: str) -> Any:
             return float(raw)
         except ValueError:
             return default
-    if key == "output_preset" and raw not in {"4k", "3k", "2k", "1k"}:
-        return "4k"
+    if key in {"output_preset", "video_preset"} and raw not in {"4k", "3k", "2k", "1k"}:
+        return "4k" if key == "output_preset" else "2k"
     return raw
 
 
@@ -123,9 +131,10 @@ def _dump(value: Any) -> str:
 
 
 def _validate(key: str, value: Any, current: dict[str, Any]) -> Any:
-    if key == "output_preset":
+    if key in {"output_preset", "video_preset"}:
         if value not in {"4k", "3k", "2k", "1k"}:
-            raise ValueError("resolution must be 4k, 3k, 2k, or 1k")
+            label = "Video resolution" if key == "video_preset" else "resolution"
+            raise ValueError(f"{label} must be 4k, 3k, 2k, or 1k")
         return value
     if key == "image_format":
         if value not in {"jpg", "png"}:
@@ -157,6 +166,21 @@ def _validate(key: str, value: Any, current: dict[str, Any]) -> Any:
         return number
     if key == "advertise_host":
         return str(value or "").strip()
+    if key == "video_crf":
+        number = int(value)
+        if number < 0 or number > 51:
+            raise ValueError("Video CRF must be from 0 to 51")
+        return number
+    if key == "video_fps":
+        number = int(value)
+        if number < 1 or number > 60:
+            raise ValueError("Video frame rate must be from 1 to 60")
+        return number
+    if key == "video_storage_bytes":
+        number = int(value)
+        if number < 1024 * 1024 * 1024:
+            raise ValueError("Video storage must be at least 1 GB")
+        return number
     return current[key]
 
 

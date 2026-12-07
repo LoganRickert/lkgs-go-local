@@ -68,6 +68,11 @@ class Photo(Base):
     image_width: Mapped[int] = mapped_column(Integer, default=0)
     image_height: Mapped[int] = mapped_column(Integer, default=0)
     depth_status: Mapped[str] = mapped_column(String(16), default="queued")
+    clip_start: Mapped[float] = mapped_column(Float, default=0.0)
+    clip_end: Mapped[float] = mapped_column(Float, default=0.0)
+    video_rotation: Mapped[int] = mapped_column(Integer, default=0)
+    video_frame: Mapped[int] = mapped_column(Integer, default=0)
+    video_status: Mapped[str] = mapped_column(String(16), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 

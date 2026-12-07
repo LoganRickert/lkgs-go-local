@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     port: int = 8000
     disable_scan: bool = False
     disable_worker: bool = False
+    ffmpeg: str = "ffmpeg"
+    ffprobe: str = "ffprobe"
 
     @property
     def database_path(self) -> Path:

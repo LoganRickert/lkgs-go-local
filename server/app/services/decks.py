@@ -52,10 +52,11 @@ def card(
     duration_ms: int = 10000,
     transition: str = "HardCut",
     transition_duration_ms: int = 0,
+    kind: str = "Graphic",
 ) -> dict[str, Any]:
     name, blend = clean_transition(transition, transition_duration_ms)
     return {
-        "type": "Graphic",
+        "type": kind,
         "path": path,
         "duration_ms": int(duration_ms),
         "transition": name,

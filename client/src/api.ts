@@ -54,6 +54,11 @@ export type Photo = {
   image_width: number;
   image_height: number;
   depth_status: string;
+  clip_start: number;
+  clip_end: number;
+  video_rotation: number;
+  video_frame: number;
+  video_status: string;
   has_quilt: boolean;
   queue_position: number | null;
   created_at: string;
@@ -142,6 +147,10 @@ export type Settings = {
   upload_max_bytes: number;
   depth_model: "small" | "base" | "large";
   default_depth: number;
+  video_preset: "4k" | "3k" | "2k" | "1k";
+  video_crf: number;
+  video_fps: number;
+  video_storage_bytes: number;
   passphrase_enabled: boolean;
 };
 
@@ -178,7 +187,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
-  session: () => request<{ passphrase_enabled: boolean }>("/api/session"),
+  session: () => request<{ passphrase_enabled: boolean; video_enabled: boolean }>("/api/session"),
   login: (passphrase: string) =>
     request<{ ok: boolean }>("/api/session", { method: "POST", body: JSON.stringify({ passphrase }) }),
   devices: () => request<Device[]>("/api/devices"),
@@ -240,6 +249,34 @@ export const api = {
     if (sidecar) data.append("sidecar", sidecar);
     return request<Photo>("/api/photos/quilt", { method: "POST", body: data });
   },
+  uploadVideo: async (
+    file: File,
+    clip: { start: number; end: number; rotation: number },
+    onProgress?: (loaded: number, total: number) => void,
+  ) => {
+    const started = await request<{ id: string; size: number }>("/api/uploads", {
+      method: "POST",
+      body: JSON.stringify({ filename: file.name, size: file.size }),
+    });
+    const chunkSize = 8 * 1024 * 1024;
+    let offset = 0;
+    for (let index = 0; offset < file.size; index += 1) {
+      const slice = file.slice(offset, offset + chunkSize);
+      const response = await fetch(`/api/uploads/${started.id}/chunks/${index}`, {
+        method: "PUT",
+        body: slice,
+        credentials: "include",
+      });
+      if (response.status === 401) throw new AuthError();
+      if (!response.ok) throw new Error(responseDetail(await response.text(), response.statusText));
+      offset += slice.size;
+      onProgress?.(Math.min(offset, file.size), file.size || 1);
+    }
+    return request<Photo>(`/api/uploads/${started.id}/complete`, {
+      method: "POST",
+      body: JSON.stringify(clip),
+    });
+  },
   rotatePhoto: (id: number, direction: "cw" | "ccw") =>
     request<Photo>(`/api/photos/${id}/rotate`, { method: "POST", body: JSON.stringify({ direction }) }),
   render: (id: number) => request<{ job_id: number }>(`/api/photos/${id}/render`, { method: "POST" }),
@@ -282,7 +319,8 @@ export const api = {
       body: data,
     });
   },
-  jobs: (active = false) => request<Job[]>(`/api/jobs?active=${active ? "true" : "false"}`),
+  jobs: (active = false) =>
+    request<Job[]>(`/api/jobs?active=${active ? "true" : "false"}`, { cache: "no-store" }),
   settings: () => request<Settings>("/api/settings"),
   saveSettings: (body: unknown) => request<Settings>("/api/settings", { method: "PUT", body: JSON.stringify(body) }),
 };

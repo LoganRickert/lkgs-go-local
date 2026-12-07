@@ -9,7 +9,7 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
 COPY --link client/ ./
 RUN pnpm build
 
-FROM python:3.11-slim-bookworm
+FROM python:3.11-slim-bookworm AS runtime
 RUN groupadd --gid 10001 lkgs \
     && useradd --uid 10001 --gid 10001 --create-home --no-log-init lkgs
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
@@ -48,3 +48,13 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
     CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/api/health' % os.environ.get('LKGS_PORT', '8000'))"]
 USER lkgs
 ENTRYPOINT ["/entrypoint.sh"]
+
+FROM runtime AS ffmpeg
+USER root
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg
+USER lkgs
+
+FROM runtime

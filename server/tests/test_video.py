@@ -1,0 +1,160 @@
+"""Video settings, names, and a short ffmpeg render. No sample media from the repo."""
+
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+from app.models import Job, Photo
+from app.services.jobs import _frame_progress
+from app.services.publish import _card_duration, _item_basename
+from app.services.video import ffmpeg_ready
+from app.config import get_settings
+
+
+def test_a_quilt_frame_weaves_to_the_panel():
+    from app.services.lenticular import PLAY_H, SCREEN_W, weave_panel
+
+    sheet = np.zeros((12, 22, 3), np.uint8)
+    sheet[:, :11] = (255, 0, 0)
+    panel = weave_panel(sheet, 11, 6)
+    assert panel.shape == (PLAY_H, SCREEN_W, 3)
+
+
+def test_video_settings_default_to_2k_and_accept_4k():
+    app = create_app()
+    client = TestClient(app)
+    settings = client.get("/api/settings")
+    assert settings.status_code == 200, settings.text
+    body = settings.json()
+    assert body["video_preset"] == "2k"
+    assert body["video_crf"] == 23
+    assert body["video_fps"] == 24
+    assert body["video_storage_bytes"] == 10 * 1024 * 1024 * 1024
+    saved = client.put("/api/settings", json={"video_preset": "4k", "video_crf": 18, "video_fps": 12})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["video_preset"] == "4k"
+    assert saved.json()["video_crf"] == 18
+    rejected = client.put("/api/settings", json={"video_preset": "8k"})
+    assert rejected.status_code == 400
+
+
+def test_playlist_names_count_photos_and_videos_apart():
+    photos = [
+        Photo(media_type="photo", quilt_path="a.jpg"),
+        Photo(media_type="photo", quilt_path="b.jpg"),
+        Photo(media_type="photo", quilt_path="c.jpg"),
+        Photo(media_type="video", quilt_path="d.mp4"),
+        Photo(media_type="video", quilt_path="e.mp4"),
+        Photo(media_type="photo", quilt_path="f.jpg"),
+        Photo(media_type="photo", quilt_path="g.jpg"),
+    ]
+    photo_number = 0
+    video_number = 0
+    names = []
+    for photo in photos:
+        name, photo_number, video_number = _item_basename(photo, photo_number, video_number)
+        names.append(name)
+    assert [name.split("_qs")[0] for name in names] == [
+        "display_001",
+        "display_002",
+        "display_003",
+        "display_video_01",
+        "display_video_02",
+        "display_004",
+        "display_005",
+    ]
+    assert all(name.endswith("_qs11x6a0.56.jpg") or name.endswith("_qs11x6a0.56.mp4") for name in names)
+    video = Photo(media_type="video", clip_start=1.5, clip_end=4)
+    assert _card_duration(video, 10000, 8000) == 2500
+    # 22 frames in 22 seconds, 231 still to go, is about 3 min 51 sec.
+    assert _frame_progress(22, 253, 0.0, 22, 22.0) == "Frame 22 of 253, 3 min 51 sec left"
+    assert _frame_progress(253, 253, 0.0, 253, 10.0) == "Frame 253 of 253"
+
+
+def test_a_video_over_the_storage_setting_is_refused():
+    app = create_app()
+    client = TestClient(app)
+    client.put("/api/settings", json={"video_storage_bytes": 1024 * 1024 * 1024})
+    refused = client.post("/api/uploads", json={"filename": "clip.mp4", "size": 2 * 1024 * 1024 * 1024})
+    assert refused.status_code == 413, refused.text
+
+
+@pytest.mark.skipif(not ffmpeg_ready(get_settings()), reason="ffmpeg is not installed")
+def test_a_short_video_becomes_a_quilt_mp4(monkeypatch):
+    # The fps filter can emit one frame fewer than duration * fps. Finish anyway.
+    monkeypatch.setattr("app.services.video.frame_total", lambda start, end, fps: 9)
+    app = create_app()
+    client = TestClient(app)
+    client.put("/api/settings", json={"video_preset": "1k", "video_fps": 4, "video_crf": 30})
+    source = Path(app.state.settings.data_dir) / "tiny.mp4"
+    completed = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x96:rate=4:duration=0.5",
+            "-pix_fmt",
+            "yuv420p",
+            str(source),
+        ],
+        check=False,
+    )
+    assert completed.returncode == 0
+    raw = source.read_bytes()
+    started = client.post("/api/uploads", json={"filename": "tiny.mp4", "size": len(raw)})
+    assert started.status_code == 200, started.text
+    upload_id = started.json()["id"]
+    chunk = client.put(f"/api/uploads/{upload_id}/chunks/0", content=raw)
+    assert chunk.status_code == 200, chunk.text
+    finished = client.post(f"/api/uploads/{upload_id}/complete", json={"start": 0, "end": 0.5, "rotation": 0})
+    assert finished.status_code == 200, finished.text
+    photo = finished.json()
+    assert photo["media_type"] == "video"
+    assert photo["depth_status"] == "queued"
+
+    from app.models import Job
+    from sqlalchemy import select
+
+    def flat(rgb):
+        return np.full(rgb.shape[:2], 0.4, dtype=np.float32)
+
+    session = app.state.session_factory()
+    try:
+        depth_job = session.scalar(select(Job).where(Job.photo_id == photo["id"], Job.kind == "depth"))
+        from app.services.jobs import JobPaused, _run_depth, _run_video
+
+        _run_depth(session, app.state.settings, depth_job, flat)
+        ready = client.get(f"/api/photos/{photo['id']}")
+        assert ready.json()["depth_status"] == "done"
+        assert ready.json()["portrait_url"]
+        rendered = client.post(f"/api/photos/{photo['id']}/render")
+        assert rendered.status_code == 200, rendered.text
+        video_job = session.scalar(select(Job).where(Job.photo_id == photo["id"], Job.kind == "video", Job.status == "queued"))
+        for _ in range(8):
+            try:
+                _run_video(session, app.state.settings, video_job, flat)
+                break
+            except JobPaused:
+                session.refresh(video_job)
+        else:
+            raise AssertionError("video render did not finish")
+    finally:
+        session.close()
+    done = client.get(f"/api/photos/{photo['id']}")
+    assert done.json()["video_status"] == "done"
+    assert done.json()["has_quilt"] is True
+    quilt = client.get(f"/api/photos/{photo['id']}/quilt")
+    assert quilt.status_code == 200, quilt.text
+    assert quilt.content[:8] != b""
+    assert len(quilt.content) > 1000
+    assert quilt.headers["content-type"].startswith("video/mp4")
+    assert quilt.headers["content-disposition"].endswith('.mp4"')

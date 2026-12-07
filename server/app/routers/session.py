@@ -5,6 +5,8 @@ from sqlalchemy.orm import Session
 from app.deps import get_session
 from app.services.settings_store import passphrase_matches, public_settings, set_passphrase
 from app.services.settings_store import get_all
+from app.services.video import ffmpeg_ready
+from app.config import get_settings
 
 router = APIRouter(prefix="/api/session")
 
@@ -16,7 +18,7 @@ class PassphraseBody(BaseModel):
 @router.get("")
 def session_state(session: Session = Depends(get_session)) -> dict:
     values = public_settings(get_all(session))
-    return {"passphrase_enabled": values["passphrase_enabled"]}
+    return {"passphrase_enabled": values["passphrase_enabled"], "video_enabled": ffmpeg_ready(get_settings())}
 
 
 @router.post("")

@@ -3,6 +3,7 @@
 import io
 import json
 import shutil
+import time
 import zipfile
 from pathlib import Path
 
@@ -76,6 +77,9 @@ class PhotoIn(BaseModel):
     hue: float | None = None
     depth_scale: float | None = None
     output_format: str | None = None
+    clip_start: float | None = None
+    clip_end: float | None = None
+    video_rotation: int | None = None
     layers: list[LayerIn] | None = None
     playlist_ids: list[int] | None = None
 
@@ -235,6 +239,19 @@ def rotate_photo(
     session: Session = Depends(require_auth),
 ) -> dict:
     photo = _photo(session, photo_id)
+    if photo.media_type == "video":
+        if body.direction not in {"cw", "ccw"}:
+            raise HTTPException(status_code=400, detail="Direction must be cw or ccw")
+        turn = 90 if body.direction == "cw" else -90
+        photo.video_rotation = (int(photo.video_rotation or 0) + turn) % 360
+        turn_layers(photo, body.direction)
+        photo.pan_x = 0.0
+        photo.pan_y = 0.0
+        _reset_video(photo)
+        clear_derived(photo)
+        refresh_hash(photo)
+        _queue_depth(session, photo)
+        return photo_out(session, photo)
     if photo.media_type != "photo":
         raise HTTPException(status_code=400, detail="An uploaded quilt stays in the order it was built")
     if body.direction not in {"cw", "ccw"}:
@@ -300,6 +317,23 @@ def update_photo(
         if body.output_format not in {"", "jpg", "png"}:
             raise HTTPException(status_code=400, detail="Format must be jpg or png")
         photo.output_format = body.output_format or None
+    start_changed = False
+    end_changed = False
+    rotation_changed = False
+    if body.clip_start is not None:
+        start = max(float(body.clip_start), 0.0)
+        start_changed = abs(start - float(photo.clip_start or 0)) > 0.001
+        photo.clip_start = start
+    if body.clip_end is not None:
+        end = max(float(body.clip_end), 0.0)
+        end_changed = abs(end - float(photo.clip_end or 0)) > 0.001
+        photo.clip_end = end
+    if body.video_rotation is not None:
+        rotation = int(body.video_rotation) % 360
+        if rotation not in {0, 90, 180, 270}:
+            raise HTTPException(status_code=400, detail="Rotation must be 0, 90, 180, or 270")
+        rotation_changed = rotation != int(photo.video_rotation or 0)
+        photo.video_rotation = rotation
     if body.layers is not None:
         photo.layers.clear()
         session.flush()
@@ -339,12 +373,29 @@ def update_photo(
         destination = Path(photo.thumb_path) if photo.thumb_path else Path(photo.portrait_path).with_name("thumb.jpg")
         write_thumbnail(load_rgb(photo.portrait_path), photo, destination)
         photo.thumb_path = str(destination)
+    # A new start or rotation needs a new first frame. Focus, depth, and the
+    # end time stay as saved. The render request queues the video again.
+    if photo.media_type == "video" and (start_changed or rotation_changed):
+        _stop_video_renders(session, photo)
+        _reset_video(photo)
+        clear_derived(photo)
+        _queue_depth(session, photo)
+    elif photo.media_type == "video" and end_changed:
+        session.commit()
     return photo_out(session, photo)
 
 
 @router.post("/{photo_id}/render")
 def render_photo(photo_id: int, session: Session = Depends(require_auth)) -> dict:
     photo = _photo(session, photo_id)
+    if photo.media_type == "video":
+        if photo.depth_status == "failed":
+            raise HTTPException(status_code=409, detail="Depth failed")
+        _stop_video_renders(session, photo)
+        _reset_video(photo)
+        photo.video_status = "rendering"
+        job = enqueue(session, "video", photo_id=photo.id, message="Queued")
+        return {"job_id": job.id}
     if photo.media_type != "quilt" and photo.depth_status != "done":
         raise HTTPException(status_code=409, detail="Depth is still running")
     job = enqueue(session, "quilt", photo_id=photo.id, message="Queued")
@@ -457,6 +508,8 @@ def download_quilt(photo_id: int, session: Session = Depends(require_auth)):
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Quilt is not ready")
     name = (photo.title or f"photo-{photo.id}").replace(" ", "-").replace('"', "")
+    if photo.media_type == "video" or path.suffix.lower() == ".mp4":
+        return FileResponse(path, media_type="video/mp4", filename=f"{name}.mp4")
     side = Path(photo.sidecar_path) if photo.sidecar_path else None
     custom = side is not None and side.is_file() and not is_generic_sidecar(side.read_text(encoding="utf-8"))
     if not custom:
@@ -526,6 +579,50 @@ def _queue_depth(session: Session, photo: Photo) -> None:
 
 def _span(value: float) -> float:
     return min(max(float(value), -1.0), 1.0)
+
+
+def _stop_video_renders(session: Session, photo: Photo) -> None:
+    """Cancel a queued or running render and wait until it has stopped writing."""
+
+    from app.services.jobs import cancel_job
+
+    active = list(
+        session.scalars(
+            select(Job).where(
+                Job.photo_id == photo.id,
+                Job.kind == "video",
+                Job.status.in_(("queued", "running")),
+            )
+        ).all()
+    )
+    for job in active:
+        cancel_job(session, job)
+    # Commit the caller's edits first. Rolling back here would drop the focus,
+    # depth, and end time that were just written on this session.
+    session.commit()
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        session.expire_all()
+        running = session.scalar(
+            select(Job.id).where(Job.photo_id == photo.id, Job.kind == "video", Job.status == "running")
+        )
+        session.commit()
+        if running is None:
+            return
+        time.sleep(0.2)
+
+
+def _reset_video(photo: Photo) -> None:
+    """Start a new render from the first frame. The last finished video stays until it is replaced."""
+
+    from app.services.video import clear_parts, release_decoder
+
+    release_decoder(photo.id)
+    photo.video_frame = 0
+    photo.video_status = "pending"
+    source = Path(photo.source_path) if photo.source_path else None
+    if source is not None:
+        clear_parts(source.parent)
 
 
 def _photo(session: Session, photo_id: int) -> Photo:

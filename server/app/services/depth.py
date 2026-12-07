@@ -83,6 +83,13 @@ def prepare_rgb(path: str, max_side: int = 960) -> np.ndarray:
     from app.services.library_store import upright
 
     image = upright(Image.open(path)).convert("RGB")
+    return fit_rgb(np.asarray(image), max_side)
+
+
+def fit_rgb(rgb: np.ndarray, max_side: int = 960) -> np.ndarray:
+    """Shrink an RGB array so its long side is at most max_side."""
+
+    image = Image.fromarray(rgb, mode="RGB")
     width, height = image.size
     scale = max_side / max(width, height, 1)
     if scale < 1:

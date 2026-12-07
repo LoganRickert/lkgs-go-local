@@ -38,7 +38,7 @@ The player loads one deck. This server writes that deck to `/LKG/server.deck` an
 
 `duration_ms` is how long the card stays on screen before the blend starts. `transition_duration_ms` is how long the blend lasts. A photo path is the filename. A Go quilt keeps `_qs11x6a0.56` in that name, for example `display_001_qs11x6a0.56.jpg`, because the player weaves only when `_qs11x6` is in the filename. The first photo in the playlist is `display_001`. `currentlyPlaying.json` points at `/LKG/server.deck`.
 
-`type` for a still image is `Graphic`. A video file would be `AudioVideo`. This server writes stills.
+`type` for a still image is `Graphic`. A rendered video is `AudioVideo`, and its path is an mp4. A video card does not use the playlist hold. `duration_ms` is the length of the encoded file.
 
 ## Transitions
 
@@ -58,4 +58,12 @@ A playlist has a default hold and a default transition. Each card can override e
 
 ## From the App
 
-The upload page can add a batch to one playlist. New Playlist keeps the name on the page until the photos finish. The playlist is created then, and the photos that uploaded are added to it. A file that fails does not stop the rest of the batch, and it is not added.
+The upload page can add a batch to one playlist. New Playlist keeps the name on the page until the photos finish. The playlist is created then, and the photos that uploaded are added to it. A file that fails does not stop the rest of the batch, and it is not added. Videos in the same drop are uploaded after the photos.
+
+## Videos
+
+Photos and videos are counted separately. The first photo is still `display_001_qs11x6a0.56.jpg`. The first video is `display_video_01_qs11x6a0.56.mp4`, then `display_video_02`, and so on. Display Video, outside a playlist, uses `display_video_qs11x6a0.56.mp4`. The marker stays in the name. The video player does not weave from it. The file is already the panel picture described in [quilts.md](quilts.md).
+
+Video Storage in Settings caps the rendered videos in one playlist. The default is 10 GB, and it cannot be set below 1 GB. The same cap applies to one source file at upload. Photo files are not part of that sum.
+
+Nothing on the Go deletes a file. After the new deck is sent, a `display_video` mp4 that this server put on the device, and that is not in the new send, is replaced with a 1 second black video. Photo files are left alone. Display Video keeps its own file, so that send does not replace it with black. Those replacements go out after the deck, so the player switches to the new list first.

@@ -89,3 +89,13 @@ A disabled layer is not drawn and is not part of the settings hash. The stored `
 ## Output
 
 The default file is a JPEG at quality 70. PNG is available when the quilt should stay lossless. The choice is global, and one photo can override it.
+
+## Video
+
+A still quilt is a sheet of views. The player weaves it when the filename contains `_qs11x6`. An mp4 is not woven that way. The stock player draws each frame as it is, so a sheet of tiles would show up as a grid.
+
+Each rendered frame is already a lenticular picture of the panel: 1440 pixels wide and 2304 pixels tall, H.264, `yuv420p`. The width matches the panel so the color columns line up. The player stretches the height to 2560. A frame 2560 pixels tall does not start on this Go. The filename can still contain `_qs11x6`. The video player ignores that marker.
+
+The sheet used to build a frame follows Video Resolution in Settings. The default is 2k, the same canvas sizes as a still. Each frame is graded, framed, and layered from that frame's depth, then woven. Focus and depth scale are the values saved on the video. The encoder uses Video Frame Rate and Video CRF. The defaults are 24 frames per second and CRF 23.
+
+The deck card type is `AudioVideo`. The hold time is the length of the encoded file, not the trim you typed, because the encoder can stop a frame early. Holding the card past the file flashes black before the loop. Names and leftover files are in [playlists.md](playlists.md).

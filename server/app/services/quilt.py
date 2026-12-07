@@ -40,6 +40,65 @@ def save_image(path: Path, rgb: np.ndarray, fmt: str, quality: int) -> None:
         image.save(path, format="JPEG", quality=int(quality), optimize=True)
 
 
+def render_arrays(
+    photo: Photo,
+    layers: list[Layer],
+    preset: str,
+    color: np.ndarray,
+    depth: np.ndarray,
+) -> np.ndarray:
+    """Grade, frame, and quilt one RGB frame and its depth map."""
+
+    layout = preset_layout(preset)
+    color = grade_rgb(
+        color,
+        getattr(photo, "brightness", 0) or 0,
+        getattr(photo, "contrast", 0) or 0,
+        getattr(photo, "saturation", 0) or 0,
+        getattr(photo, "warmth", 0) or 0,
+        getattr(photo, "tint", 0) or 0,
+        getattr(photo, "hue", 0) or 0,
+    )
+    if depth.shape[:2] != color.shape[:2]:
+        depth = resize_to(depth, color.shape[1], color.shape[0])
+    tile_width = int(layout["tile_width"])
+    tile_height = int(layout["tile_height"])
+    placement = frame_placement(
+        color.shape[1],
+        color.shape[0],
+        photo.fit_mode,
+        photo.pan_x,
+        photo.pan_y,
+        photo.zoom,
+        tile_width,
+        tile_height,
+    )
+    framed, framed_depth, origin = _oversample_sides(
+        color,
+        depth,
+        placement,
+        tile_width,
+        tile_height,
+        _side_margin(photo.focus, photo.depth_scale),
+    )
+    center = slice(origin, origin + tile_width)
+    framed[:, center], framed_depth[:, center] = apply_layers(framed[:, center], framed_depth[:, center], layers)
+    shaped = (framed_depth.astype(np.float32) - np.float32(photo.focus)) * np.float32(photo.depth_scale)
+    views = [
+        view[:, center]
+        for view in render_forward(framed, shaped, int(layout["columns"]) * int(layout["rows"]))
+    ]
+    return pack_views(
+        views,
+        columns=int(layout["columns"]),
+        rows=int(layout["rows"]),
+        tile_width=int(layout["tile_width"]),
+        tile_height=int(layout["tile_height"]),
+        canvas_width=int(layout["canvas_width"]),
+        canvas_height=int(layout["canvas_height"]),
+    )
+
+
 def render_photo(
     photo: Photo,
     layers: list[Layer],
@@ -49,56 +108,10 @@ def render_photo(
     destination: Path,
 ) -> tuple[Path, Path]:
     layout = preset_layout(preset)
-    color = load_rgb(photo.portrait_path or photo.source_path)
     if photo.depth_path and Path(photo.depth_path).is_file() and photo.media_type != "quilt":
-        color = grade_rgb(
-            color,
-            getattr(photo, "brightness", 0) or 0,
-            getattr(photo, "contrast", 0) or 0,
-            getattr(photo, "saturation", 0) or 0,
-            getattr(photo, "warmth", 0) or 0,
-            getattr(photo, "tint", 0) or 0,
-            getattr(photo, "hue", 0) or 0,
-        )
+        color = load_rgb(photo.portrait_path or photo.source_path)
         depth = load_depth(photo.depth_path)
-        if depth.shape[:2] != color.shape[:2]:
-            depth = resize_to(depth, color.shape[1], color.shape[0])
-        tile_width = int(layout["tile_width"])
-        tile_height = int(layout["tile_height"])
-        placement = frame_placement(
-            color.shape[1],
-            color.shape[0],
-            photo.fit_mode,
-            photo.pan_x,
-            photo.pan_y,
-            photo.zoom,
-            tile_width,
-            tile_height,
-        )
-        framed, framed_depth, origin = _oversample_sides(
-            color,
-            depth,
-            placement,
-            tile_width,
-            tile_height,
-            _side_margin(photo.focus, photo.depth_scale),
-        )
-        center = slice(origin, origin + tile_width)
-        framed[:, center], framed_depth[:, center] = apply_layers(framed[:, center], framed_depth[:, center], layers)
-        shaped = (framed_depth.astype(np.float32) - np.float32(photo.focus)) * np.float32(photo.depth_scale)
-        views = [
-            view[:, center]
-            for view in render_forward(framed, shaped, int(layout["columns"]) * int(layout["rows"]))
-        ]
-        quilt = pack_views(
-            views,
-            columns=int(layout["columns"]),
-            rows=int(layout["rows"]),
-            tile_width=int(layout["tile_width"]),
-            tile_height=int(layout["tile_height"]),
-            canvas_width=int(layout["canvas_width"]),
-            canvas_height=int(layout["canvas_height"]),
-        )
+        quilt = render_arrays(photo, layers, preset, color, depth)
     else:
         quilt = load_rgb(photo.quilt_path or photo.source_path)
         quilt = resize_to(quilt, int(layout["canvas_width"]), int(layout["canvas_height"]))

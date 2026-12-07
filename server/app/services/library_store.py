@@ -235,10 +235,14 @@ def refresh_display(photo: Photo) -> None:
 
 
 def clear_derived(photo: Photo) -> None:
-    """Drop the depth map and quilt. They were built from the previous pixels."""
+    """Drop the depth map and quilt. They were built from the previous pixels.
+
+    A video keeps its last finished file so a queued render can still be downloaded.
+    """
 
     source = Path(photo.source_path) if photo.source_path else None
-    for field in ("depth_path", "quilt_path", "sidecar_path"):
+    fields = ("depth_path",) if photo.media_type == "video" else ("depth_path", "quilt_path", "sidecar_path")
+    for field in fields:
         raw = getattr(photo, field) or ""
         path = Path(raw) if raw else None
         if path is not None and path.is_file() and path != source:

@@ -100,13 +100,39 @@ export function SettingsPage() {
           </p>
         )}
         <label>
-          Resolution
+          Photo Resolution
           <select value={settings.output_preset} onChange={(event) => setSettings({ ...settings, output_preset: event.target.value as Settings["output_preset"] })}>
             <option value="4k">4k</option>
             <option value="3k">3k</option>
             <option value="2k">2k</option>
             <option value="1k">1k</option>
           </select>
+        </label>
+        <label>
+          Video Resolution
+          <select value={settings.video_preset} onChange={(event) => setSettings({ ...settings, video_preset: event.target.value as Settings["video_preset"] })}>
+            <option value="4k">4k</option>
+            <option value="3k">3k</option>
+            <option value="2k">2k</option>
+            <option value="1k">1k</option>
+          </select>
+        </label>
+        <label>
+          Video CRF
+          <input type="number" min={0} max={51} value={settings.video_crf} onChange={(event) => setSettings({ ...settings, video_crf: Number(event.target.value) })} />
+        </label>
+        <label>
+          Video Frame Rate
+          <input type="number" min={1} max={60} value={settings.video_fps} onChange={(event) => setSettings({ ...settings, video_fps: Number(event.target.value) })} />
+        </label>
+        <label>
+          Video Storage (GB)
+          <input
+            type="number"
+            min={1}
+            value={Math.max(1, Math.round(settings.video_storage_bytes / (1024 * 1024 * 1024)))}
+            onChange={(event) => setSettings({ ...settings, video_storage_bytes: Number(event.target.value) * 1024 * 1024 * 1024 })}
+          />
         </label>
         <label>
           Format

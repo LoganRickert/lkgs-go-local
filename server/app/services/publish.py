@@ -128,13 +128,21 @@ def publish_playlist(session: Session, settings: Settings, job: Job) -> None:
     )
     cards = []
     uploads: list[tuple[str, DeviceFile, str, int | None]] = []
-    for index, item in enumerate(items):
+    keep: set[str] = set()
+    photo_number = 0
+    video_number = 0
+    video_bytes = 0
+    from app.services.settings_store import get_value
+
+    limit = int(get_value(session, "video_storage_bytes"))
+    for item in items:
         photo = session.get(Photo, item.photo_id)
         if photo is None or not photo.quilt_path:
             raise RuntimeError(f"photo {item.photo_id} has no quilt yet")
-        suffix = Path(photo.quilt_path).suffix.lower() or ".jpg"
-        # Playlist order, starting at display_001. This does not reuse a photo's old slot name.
-        basename = f"{apply_quilt_marker(f'display_{index + 1:03d}', _weave_marker(photo))}{suffix}"
+        if photo.media_type == "video":
+            video_bytes += Path(photo.quilt_path).stat().st_size
+        basename, photo_number, video_number = _item_basename(photo, photo_number, video_number)
+        keep.add(basename)
         record = _lookup_file(session, device.id, basename)
         changed = (
             job.force
@@ -142,14 +150,20 @@ def publish_playlist(session: Session, settings: Settings, job: Job) -> None:
             or record.photo_id != photo.id
             or record.settings_hash != (photo.settings_hash or "")
         )
-        # The quilt is already in invertViews false order. Play and Sync send the image only.
         if changed:
             _place(settings, photo.quilt_path, basename)
             uploads.append((basename, record, photo.settings_hash or "", photo.id))
         transition = item.transition or playlist.transition
         blend = item.transition_duration_ms if item.transition_duration_ms is not None else playlist.transition_duration_ms
-        duration = item.duration_ms if item.duration_ms is not None else playlist.duration_ms
-        cards.append(card(basename, duration, transition, blend))
+        duration = _card_duration(photo, item.duration_ms, playlist.duration_ms)
+        kind = "AudioVideo" if photo.media_type == "video" else "Graphic"
+        cards.append(card(basename, duration, transition, blend, kind))
+    if video_bytes > limit:
+        raise RuntimeError(f"Playlist video is {video_bytes} bytes, over the {limit} byte storage limit")
+    stubs = [
+        (name, _lookup_file(session, device.id, name), "black", None)
+        for name in _queue_stubs(session, settings, device, keep)
+    ]
     showing = device.last_playlist_id == playlist.id and device.solo_photo_id is None
     # A save of one photo uploads that image only. Play and Sync decide the deck and pin.
     if not job.skip_deck:
@@ -166,6 +180,8 @@ def publish_playlist(session: Session, settings: Settings, job: Job) -> None:
         if job.force or not showing:
             _write_json(settings.publish_dir / TOOLKIT_NAME, toolkit)
             uploads.append((TOOLKIT_NAME, toolkit_row, toolkit_hash, None))
+    # Blank leftover videos after the deck, so the player switches before that upload.
+    uploads.extend(stubs)
     if not uploads:
         job.message = "Playlist is already on the device"
         session.commit()
@@ -175,7 +191,8 @@ def publish_playlist(session: Session, settings: Settings, job: Job) -> None:
     base = f"http://{advertise}:{settings.port}/media"
     for index, (name, record, digest, photo_id) in enumerate(uploads, start=1):
         _stop_if_cancelled(session, job)
-        job.message = f"Sending {name} ({index} of {len(uploads)})"
+        action = "Clearing leftover" if digest == "black" else "Sending"
+        job.message = f"{action} {name} ({index} of {len(uploads)})"
         session.commit()
         url = f"{base}/{name}"
         clear_fetch(name)
@@ -211,6 +228,7 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
     basename = _display_basename(photo)
     _place(settings, photo.quilt_path, basename)
     names = [basename]
+    stubs = _queue_stubs(session, settings, device, {basename})
     already_showing = device.last_playlist_id is None and device.solo_photo_id == photo.id
     on_deck = session.scalar(
         select(DeviceFile.id).where(
@@ -223,16 +241,24 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
     # The Go weaves from the filename. The pixels are already in invertViews false order, so
     # this send never includes basename.json. The name is display_..., not slot_001, so an
     # older sidecar left beside slot_001 does not apply.
-    if not job.skip_deck and (job.force or not already_showing or on_deck is None):
-        _write_json(settings.publish_dir / DECK_NAME, deck_document([card(basename, 60000)]))
+    # A video that is already on screen still needs the deck. Replacing the
+    # mp4 without it leaves the player on the loading screen, which is what
+    # happened when this video was sent a second time.
+    reload_video = photo.media_type == "video"
+    if not job.skip_deck and (job.force or not already_showing or on_deck is None or reload_video):
+        hold = _card_duration(photo, None, 60000)
+        kind = "AudioVideo" if photo.media_type == "video" else "Graphic"
+        _write_json(settings.publish_dir / DECK_NAME, deck_document([card(basename, hold, kind=kind)]))
         _write_json(settings.publish_dir / TOOLKIT_NAME, toolkit_document())
         names.extend([DECK_NAME, TOOLKIT_NAME])
+    names.extend(stubs)
     advertise = _advertise(session, settings, device.ip)
     client = GoClient(device.ip, timeout=8.0)
     base = f"http://{advertise}:{settings.port}/media"
     for index, name in enumerate(names, start=1):
         _stop_if_cancelled(session, job)
-        job.message = f"Sending {name} ({index} of {len(names)})"
+        action = "Clearing leftover" if name in stubs else "Sending"
+        job.message = f"{action} {name} ({index} of {len(names)})"
         session.commit()
         url = f"{base}/{name}"
         clear_fetch(name)
@@ -242,6 +268,11 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
             raise ProtocolError(f"the Go rejected {name} (ack {reply.ack})")
         if not wait_for_fetch(name, timeout=90.0, session=session, job=job):
             raise ProtocolError(f"the Go accepted {name} and never downloaded {url}")
+        if name in stubs:
+            record = _lookup_file(session, device.id, name)
+            record.settings_hash = "black"
+            record.photo_id = None
+            record.uploaded_at = datetime.now(timezone.utc)
         job.message = f"Waiting for the player to restart after {name}"
         session.commit()
         _pause(session, job, PLAYER_RESTART_SECONDS)
@@ -252,7 +283,7 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
     record.uploaded_at = datetime.now(timezone.utc)
     device.last_playlist_id = None
     device.solo_photo_id = photo.id
-    job.message = "Photo is on the device"
+    job.message = "Video is on the device" if photo.media_type == "video" else "Photo is on the device"
     session.commit()
 
 
@@ -296,10 +327,86 @@ def publish_photo(session: Session, settings: Settings, job: Job) -> None:
 
 
 def _display_basename(photo: Photo) -> str:
-    """Display Photo always overwrites one file named display. Playlists keep their own names."""
+    """Display Photo overwrites one file named display. Display Video uses display_video."""
 
     suffix = Path(photo.quilt_path).suffix.lower() or ".jpg"
-    return f"{apply_quilt_marker('display', _weave_marker(photo))}{suffix}"
+    stem = "display_video" if photo.media_type == "video" else "display"
+    return f"{apply_quilt_marker(stem, _weave_marker(photo))}{suffix}"
+
+
+def _item_basename(photo: Photo, photo_number: int, video_number: int) -> tuple[str, int, int]:
+    """Photos and videos each keep their own counter. Photos stay display_001."""
+
+    suffix = Path(photo.quilt_path).suffix.lower() or (".mp4" if photo.media_type == "video" else ".jpg")
+    if photo.media_type == "video":
+        video_number += 1
+        stem = f"display_video_{video_number:02d}"
+    else:
+        photo_number += 1
+        stem = f"display_{photo_number:03d}"
+    return f"{apply_quilt_marker(stem, _weave_marker(photo))}{suffix}", photo_number, video_number
+
+
+def _card_duration(photo: Photo, item_ms: int | None, playlist_ms: int) -> int:
+    if photo.media_type == "video":
+        # The trim can run past the last frame the encoder actually wrote.
+        # Holding the card for that extra time is a black flash before the loop.
+        encoded = _encoded_duration_ms(photo)
+        if encoded is not None:
+            return encoded
+        seconds = max(float(photo.clip_end or 0) - float(photo.clip_start or 0), 0.1)
+        return max(int(round(seconds * 1000)), 1)
+    if item_ms is not None:
+        return int(item_ms)
+    return int(playlist_ms)
+
+
+def _encoded_duration_ms(photo: Photo) -> int | None:
+    path = Path(photo.quilt_path) if photo.quilt_path else None
+    if path is None or not path.is_file():
+        return None
+    from app.config import get_settings
+    from app.services.video import VideoError, probe_duration
+
+    try:
+        duration = probe_duration(get_settings(), path)
+    except (OSError, VideoError):
+        return None
+    return max(int(round(duration * 1000)), 1)
+
+
+def _queue_stubs(session: Session, settings: Settings, device: Device, keep: set[str]) -> list[str]:
+    """Replace video files this server left on the Go with a one second black video."""
+
+    from app.services.settings_store import get_value
+    from app.services.video import VideoError, black_video
+
+    rows = list(
+        session.scalars(
+            select(DeviceFile).where(DeviceFile.device_id == device.id, DeviceFile.uploaded_at.is_not(None))
+        )
+    )
+    stale = [
+        row
+        for row in rows
+        if "display_video" in row.basename and row.basename.endswith(".mp4") and row.basename not in keep and row.settings_hash != "black"
+    ]
+    if not stale:
+        return []
+    try:
+        path = black_video(
+            settings,
+            str(get_value(session, "video_preset")),
+            int(get_value(session, "video_fps")),
+            int(get_value(session, "video_crf")),
+        )
+    except VideoError as exc:
+        raise RuntimeError(str(exc)) from exc
+    names = []
+    for row in stale:
+        _place(settings, str(path), row.basename)
+        names.append(row.basename)
+    return names
 
 
 def _weave_marker(photo: Photo) -> str:
