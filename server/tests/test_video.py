@@ -127,6 +127,7 @@ def test_a_short_video_becomes_a_quilt_mp4(monkeypatch):
     assert finished.status_code == 200, finished.text
     photo = finished.json()
     assert photo["media_type"] == "video"
+    assert photo["audio_gain_db"] == -5
     assert photo["depth_status"] == "queued"
 
     from app.models import Job

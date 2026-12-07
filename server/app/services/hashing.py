@@ -42,6 +42,7 @@ def settings_payload(photo: Photo, layers: list[Layer]) -> dict[str, Any]:
         "clip_start": round(float(getattr(photo, "clip_start", 0) or 0), 3),
         "clip_end": round(float(getattr(photo, "clip_end", 0) or 0), 3),
         "video_rotation": int(getattr(photo, "video_rotation", 0) or 0),
+        "audio_gain_db": round(float(-5 if getattr(photo, "audio_gain_db", None) is None else photo.audio_gain_db), 1),
         "layers": [
             {
                 "kind": layer.kind,

@@ -80,8 +80,12 @@ def photo_out(session: Session, photo: Photo, duplicate_of: int | None = None) -
             .order_by(Job.id.desc())
         )
         if job is not None and job.status == "queued":
+            from app.services.jobs import RENDER_KINDS
+
             ahead = session.scalar(
-                select(func.count()).select_from(Job).where(Job.status == "queued", Job.id <= job.id)
+                select(func.count())
+                .select_from(Job)
+                .where(Job.status == "queued", Job.kind.in_(RENDER_KINDS), Job.id <= job.id)
             )
             position = int(ahead or 1)
         elif job is not None:
@@ -116,6 +120,7 @@ def photo_out(session: Session, photo: Photo, duplicate_of: int | None = None) -
         "clip_start": photo.clip_start,
         "clip_end": photo.clip_end,
         "video_rotation": photo.video_rotation,
+        "audio_gain_db": photo.audio_gain_db,
         "video_frame": photo.video_frame,
         "video_status": photo.video_status,
         "has_quilt": bool(photo.quilt_path),
@@ -178,7 +183,10 @@ def item_out(session: Session, item: PlaylistItem) -> dict:
     }
 
 
-def job_out(job: Job) -> dict:
+def job_out(session: Session, job: Job) -> dict:
+    photo = session.get(Photo, job.photo_id) if job.photo_id else None
+    playlist = session.get(Playlist, job.playlist_id) if job.playlist_id else None
+    device = session.get(Device, job.device_id) if job.device_id else None
     return {
         "id": job.id,
         "kind": job.kind,
@@ -186,6 +194,9 @@ def job_out(job: Job) -> dict:
         "photo_id": job.photo_id,
         "playlist_id": job.playlist_id,
         "device_id": job.device_id,
+        "photo_title": photo.title if photo is not None else "",
+        "playlist_name": playlist.name if playlist is not None else "",
+        "device_label": (device.label or "") if device is not None else "",
         "message": job.message,
         "error": job.error,
         "created_at": stamp(job.created_at),

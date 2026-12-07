@@ -1,7 +1,7 @@
 import { Loader2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, type Device, type Photo, type Playlist } from "../api";
+import { api, type Device, type Job, type Photo, type Playlist } from "../api";
 import { useStatus } from "../status";
 
 function statusClass(status: string) {
@@ -35,6 +35,27 @@ function HomePlaylist({ playlist }: { playlist: Playlist }) {
   );
 }
 
+const JOB_KIND: Record<string, string> = {
+  depth: "Depth",
+  quilt: "Quilt",
+  video: "Video",
+  display: "Display",
+  sync: "Sync",
+  publish: "Publish",
+};
+
+function jobHeading(job: Job): string {
+  const kind = JOB_KIND[job.kind] || job.kind;
+  const subject = job.kind === "publish" ? job.playlist_name || job.photo_title : job.photo_title || job.playlist_name;
+  return subject ? `${kind}: ${subject}` : kind;
+}
+
+function jobDetail(job: Job): string {
+  const message = job.message && job.message !== "Queued" ? job.message : "";
+  if (job.device_label && message) return `${job.device_label}. ${message}`;
+  return job.device_label || message;
+}
+
 function statusLabel(status: string) {
   if (status === "done") return "Ready";
   if (status === "queued") return "Queued";
@@ -47,6 +68,8 @@ export function HomePage() {
   const [devices, setDevices] = useState<Device[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [photos, setPhotos] = useState<Photo[]>([]);
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [cancelling, setCancelling] = useState<number | null>(null);
   const [ip, setIp] = useState("");
   const [scanning, setScanning] = useState(false);
   const setStatus = useStatus();
@@ -62,14 +85,30 @@ export function HomePage() {
   }
 
   async function load() {
-    const [nextDevices, nextPlaylists, nextPhotos] = await Promise.all([
+    const [nextDevices, nextPlaylists, nextPhotos, nextJobs] = await Promise.all([
       api.devices(),
       api.playlists(),
       api.photos(new URLSearchParams({ sort: "newest", limit: "20" })),
+      api.jobs(true),
     ]);
     setDevices(nextDevices);
     setPlaylists(nextPlaylists);
     setPhotos(nextPhotos.slice(0, 20));
+    setJobs(nextJobs);
+  }
+
+  async function cancel(job: Job) {
+    setCancelling(job.id);
+    setStatus("Cancelling");
+    try {
+      await api.cancelJob(job.id);
+      setJobs((current) => current.filter((item) => item.id !== job.id));
+      setStatus("Cancelled");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Cancel failed");
+    } finally {
+      setCancelling(null);
+    }
   }
 
   useEffect(() => {
@@ -77,7 +116,13 @@ export function HomePage() {
     const timer = window.setInterval(() => {
       load().catch(() => undefined);
     }, 15000);
-    return () => window.clearInterval(timer);
+    const jobsTimer = window.setInterval(() => {
+      api.jobs(true).then(setJobs).catch(() => undefined);
+    }, 2000);
+    return () => {
+      window.clearInterval(timer);
+      window.clearInterval(jobsTimer);
+    };
   }, [setStatus]);
 
   const latestPlaylists = [...playlists]
@@ -88,6 +133,7 @@ export function HomePage() {
     <>
       <h1>LKGS Local</h1>
       <div className="stack home">
+        <div className="home-column">
         <section className="card" aria-labelledby="devices-heading" aria-busy={scanning}>
           <div className="spread">
             <h2 id="devices-heading">Devices</h2>
@@ -127,6 +173,40 @@ export function HomePage() {
             <button type="submit" disabled={!ip.trim()}>Add Device</button>
           </form>
         </section>
+        <section className="card" aria-labelledby="queue-heading">
+          <h2 id="queue-heading">Queue</h2>
+          {jobs.length === 0 ? (
+            <p className="muted">No Jobs</p>
+          ) : (
+            <ul className="queue-list">
+              {jobs.map((job) => {
+                const heading = jobHeading(job);
+                const detail = jobDetail(job);
+                const state = job.status === "running" ? "Running" : "Queued";
+                return (
+                  <li key={job.id}>
+                    <span className="device-copy">
+                      <span className="device-name" title={heading}>{heading}</span>
+                      {detail && <span className="muted">{detail}</span>}
+                    </span>
+                    <span className={statusClass(job.status)}>{state}</span>
+                    <button
+                      type="button"
+                      className="secondary"
+                      title="Stop this job."
+                      onClick={() => cancel(job)}
+                      disabled={cancelling === job.id}
+                      aria-busy={cancelling === job.id}
+                    >
+                      Cancel
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+        </div>
         <section className="card" aria-labelledby="playlists-heading">
           <div className="spread">
             <h2 id="playlists-heading">Playlists</h2>

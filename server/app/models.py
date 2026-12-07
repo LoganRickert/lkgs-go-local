@@ -71,6 +71,7 @@ class Photo(Base):
     clip_start: Mapped[float] = mapped_column(Float, default=0.0)
     clip_end: Mapped[float] = mapped_column(Float, default=0.0)
     video_rotation: Mapped[int] = mapped_column(Integer, default=0)
+    audio_gain_db: Mapped[float] = mapped_column(Float, default=-5.0)
     video_frame: Mapped[int] = mapped_column(Integer, default=0)
     video_status: Mapped[str] = mapped_column(String(16), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

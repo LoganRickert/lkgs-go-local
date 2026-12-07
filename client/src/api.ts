@@ -57,6 +57,7 @@ export type Photo = {
   clip_start: number;
   clip_end: number;
   video_rotation: number;
+  audio_gain_db: number;
   video_frame: number;
   video_status: string;
   has_quilt: boolean;
@@ -134,6 +135,9 @@ export type Job = {
   photo_id: number | null;
   playlist_id: number | null;
   device_id: number | null;
+  photo_title?: string;
+  playlist_name?: string;
+  device_label?: string;
   message: string;
   error: string;
 };

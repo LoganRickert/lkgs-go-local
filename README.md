@@ -4,6 +4,10 @@ LKGS Local lets you show your own photos and videos on a Looking Glass Go withou
 
 It is designed to work with any stock Go running firmware v1.1.0.
 
+In the official iPhone or Android app, make sure the Go has no synced playlists. You may need to delete all of your playlists so that none of them remain synced.
+
+If you ever get yourself into a pickle (where it's not wanting to show the image and getting stuck), I've found that adding a playlist back in the official app and syncing the playlist in the app gets it back to a known state. Upload an image using this server while it's still synced to that playlist, then delete that synced playlist and reboot and it should be fixed.
+
 ![Home. Devices, playlists, and recent uploads.](screenshots/lkgs-home-page.jpg)
 
 ## Run it with Docker

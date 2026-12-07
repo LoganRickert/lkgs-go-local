@@ -361,6 +361,57 @@ def test_failed_display_is_saved_before_the_error_is_logged(monkeypatch):
         other.close()
 
 
+def test_a_send_does_not_wait_behind_a_render():
+    from sqlalchemy import func, select, update
+
+    from app.models import Job
+    from app.services.jobs import DEVICE_KINDS, RENDER_KINDS, enqueue, run_available
+
+    app = create_app()
+    client = TestClient(app)
+    session = app.state.session_factory()
+    render = enqueue(session, "quilt", message="Queued")
+    send = enqueue(session, "display", message="Queued")
+    session.close()
+
+    session = app.state.session_factory()
+    try:
+        assert run_available(session, app.state.settings, kinds=DEVICE_KINDS) is True
+        stored_send = session.get(Job, send.id)
+        stored_render = session.get(Job, render.id)
+        assert stored_send is not None and stored_send.status != "queued"
+        assert stored_render is not None and stored_render.status == "queued"
+        waiting = enqueue(session, "display", message="Queued")
+    finally:
+        session.close()
+
+    response = client.post("/api/photos", files=[("files", ("portrait.png", _png(), "image/png"))])
+    assert response.status_code == 200, response.text
+    photo = response.json()[0]
+    session = app.state.session_factory()
+    try:
+        depth = session.scalar(
+            select(Job).where(Job.photo_id == photo["id"], Job.kind == "depth", Job.status == "queued")
+        )
+        assert depth is not None
+        everything = session.scalar(
+            select(func.count()).select_from(Job).where(Job.status == "queued", Job.id <= depth.id)
+        )
+        renders = session.scalar(
+            select(func.count())
+            .select_from(Job)
+            .where(Job.status == "queued", Job.kind.in_(RENDER_KINDS), Job.id <= depth.id)
+        )
+        assert int(everything or 0) > int(renders or 0)
+        assert photo["queue_position"] == int(renders or 0)
+        session.execute(
+            update(Job).where(Job.id.in_((render.id, waiting.id))).values(status="done", message="Drained")
+        )
+        session.commit()
+    finally:
+        session.close()
+
+
 def test_enqueued_job_is_visible_to_the_next_request():
     from app.models import Job
     from app.services.jobs import enqueue
@@ -631,6 +682,53 @@ def test_playlist_play_does_not_send_a_quilt_sidecar(monkeypatch):
         finished.status = "done"
     session.commit()
     session.close()
+
+
+def test_volume_defaults_to_minus_five_decibels():
+    app = create_app()
+    client = TestClient(app)
+    response = client.post("/api/photos", files=[("files", ("portrait.png", _png(), "image/png"))])
+    assert response.status_code == 200, response.text
+    photo = response.json()[0]
+    assert photo["audio_gain_db"] == -5
+    louder = client.patch(f"/api/photos/{photo['id']}", json={"audio_gain_db": 40})
+    assert louder.status_code == 200, louder.text
+    assert louder.json()["audio_gain_db"] == 10
+    quieter = client.patch(f"/api/photos/{photo['id']}", json={"audio_gain_db": -90})
+    assert quieter.json()["audio_gain_db"] == -60
+
+
+def test_cancel_stops_a_queued_depth_and_names_it():
+    from sqlalchemy import select
+
+    from app.models import Job
+
+    app = create_app()
+    client = TestClient(app)
+    response = client.post("/api/photos", files=[("files", ("portrait.png", _png(), "image/png"))])
+    assert response.status_code == 200, response.text
+    photo = response.json()[0]
+    session = app.state.session_factory()
+    job = session.scalar(
+        select(Job).where(Job.photo_id == photo["id"], Job.kind == "depth", Job.status == "queued")
+    )
+    assert job is not None
+    job_id = job.id
+    session.close()
+
+    listed = client.get("/api/jobs?active=true")
+    assert listed.status_code == 200, listed.text
+    match = next(item for item in listed.json() if item["id"] == job_id)
+    assert match["photo_title"] == photo["title"]
+    assert match["kind"] == "depth"
+
+    cancelled = client.post(f"/api/jobs/{job_id}/cancel")
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["status"] == "cancelled"
+    body = client.get(f"/api/photos/{photo['id']}").json()
+    assert body["depth_status"] == "failed"
+    again = client.get("/api/jobs?active=true").json()
+    assert all(item["id"] != job_id for item in again)
 
 
 def test_cancel_stops_a_queued_display():

@@ -1,4 +1,4 @@
-"""Depth Anything V2. One model stays loaded for the single worker."""
+"""Depth Anything V2. One model stays loaded for the render worker."""
 
 from pathlib import Path
 

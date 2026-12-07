@@ -80,6 +80,7 @@ class PhotoIn(BaseModel):
     clip_start: float | None = None
     clip_end: float | None = None
     video_rotation: int | None = None
+    audio_gain_db: float | None = None
     layers: list[LayerIn] | None = None
     playlist_ids: list[int] | None = None
 
@@ -334,6 +335,8 @@ def update_photo(
             raise HTTPException(status_code=400, detail="Rotation must be 0, 90, 180, or 270")
         rotation_changed = rotation != int(photo.video_rotation or 0)
         photo.video_rotation = rotation
+    if body.audio_gain_db is not None:
+        photo.audio_gain_db = min(max(float(body.audio_gain_db), -60.0), 10.0)
     if body.layers is not None:
         photo.layers.clear()
         session.flush()

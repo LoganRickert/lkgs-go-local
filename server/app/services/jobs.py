@@ -1,4 +1,4 @@
-"""One worker for depth and quilt renders, then publishes on that same thread."""
+"""Two workers. One renders depth, quilts, and video. The other sends files to a device."""
 
 import threading
 import time
@@ -16,10 +16,12 @@ from app.services.hashing import settings_hash
 from app.services.library_store import photo_dir, refresh_hash
 from app.services.quilt import load_rgb, render_photo, write_thumbnail
 
-_worker: threading.Thread | None = None
+_workers: list[threading.Thread] = []
 _stop = threading.Event()
 
-SEND_KINDS = ("display", "sync", "publish", "video")
+RENDER_KINDS = ("depth", "quilt", "video")
+DEVICE_KINDS = ("display", "sync", "publish")
+SEND_KINDS = ("display", "sync", "publish", "video", "depth", "quilt")
 
 
 class JobCancelled(Exception):
@@ -27,7 +29,7 @@ class JobCancelled(Exception):
 
 
 class JobPaused(Exception):
-    """A long video stepped aside so an older photo job can run."""
+    """A long video stepped aside so a photo render can run."""
 
 
 def enqueue(session: Session, kind: str, **fields) -> Job:
@@ -40,22 +42,38 @@ def enqueue(session: Session, kind: str, **fields) -> Job:
 
 
 def start_worker(factory: sessionmaker[Session], settings: Settings) -> None:
-    global _worker
-    if _worker is not None and _worker.is_alive():
+    global _workers
+    if any(thread.is_alive() for thread in _workers):
         return
     _stop.clear()
-    _worker = threading.Thread(target=_loop, args=(factory, settings), name="lkgs-jobs", daemon=True)
-    _worker.start()
+    _workers = [
+        threading.Thread(
+            target=_loop, args=(factory, settings, RENDER_KINDS), name="lkgs-render", daemon=True
+        ),
+        threading.Thread(
+            target=_loop, args=(factory, settings, DEVICE_KINDS), name="lkgs-device", daemon=True
+        ),
+    ]
+    for thread in _workers:
+        thread.start()
 
 
 def stop_worker() -> None:
     _stop.set()
 
 
-def run_available(session: Session, settings: Settings, estimator=None) -> bool:
-    """Run the oldest queued job. Returns True when a job ran."""
+def run_available(
+    session: Session,
+    settings: Settings,
+    estimator=None,
+    kinds: tuple[str, ...] | None = None,
+) -> bool:
+    """Run the oldest queued job in this queue. Returns True when a job ran."""
 
-    job = session.scalar(select(Job).where(Job.status == "queued").order_by(Job.created_at, Job.id).limit(1))
+    waiting = select(Job).where(Job.status == "queued")
+    if kinds is not None:
+        waiting = waiting.where(Job.kind.in_(kinds))
+    job = session.scalar(waiting.order_by(Job.created_at, Job.id).limit(1))
     if job is None:
         return False
     started = datetime.now(timezone.utc)
@@ -110,10 +128,14 @@ def run_available(session: Session, settings: Settings, estimator=None) -> bool:
 
 
 def cancel_job(session: Session, job: Job) -> Job:
-    """Stop a queued or running send, or a video render. Depth and quilt renders are left alone."""
+    """Stop a queued or running job. A depth or quilt that already started still finishes that step."""
 
     if job.kind not in SEND_KINDS:
         raise ValueError("This job cannot be cancelled")
+    if job.kind == "depth" and job.photo_id and job.status == "queued":
+        photo = session.get(Photo, job.photo_id)
+        if photo is not None and photo.depth_status == "queued":
+            photo.depth_status = "failed"
     if job.kind == "video" and job.photo_id:
         from app.services.video import release_decoder
 
@@ -174,11 +196,11 @@ def _mark_failed(session: Session, job: Job, exc: Exception) -> None:
     session.commit()
 
 
-def _loop(factory: sessionmaker[Session], settings: Settings) -> None:
+def _loop(factory: sessionmaker[Session], settings: Settings, kinds: tuple[str, ...]) -> None:
     while not _stop.is_set():
         session = factory()
         try:
-            ran = run_available(session, settings)
+            ran = run_available(session, settings, kinds=kinds)
         except Exception:
             traceback.print_exc()
             ran = False
@@ -471,8 +493,9 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
         if paused:
             park_decoder(photo.id, decoder)
             decoder = None
-            # Photos and sends queued while this was running go next. Other videos
-            # stay behind this one, so a second render waits until this one finishes.
+            # Photo renders queued while this was running go next. A send has its
+            # own worker, so it does not pause the video. Other videos stay behind
+            # this one, so a second render waits until this one finishes.
             now = datetime.now(timezone.utc)
             session.execute(
                 update(Job)
@@ -499,7 +522,15 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
         concat_parts(settings, parts, staging)
         mixed = folder / "quilt.audio.mp4"
         try:
-            attach_source_audio(settings, staging, Path(photo.source_path), start, end, mixed)
+            attach_source_audio(
+                settings,
+                staging,
+                Path(photo.source_path),
+                start,
+                end,
+                mixed,
+                float(photo.audio_gain_db if photo.audio_gain_db is not None else -5),
+            )
         except VideoError as exc:
             mixed.unlink(missing_ok=True)
             raise RuntimeError(str(exc)) from exc
@@ -565,12 +596,15 @@ def _remaining_label(seconds: float) -> str:
 
 
 def _others_waiting(session: Session, job_id: int) -> bool:
-    """A photo or a send can cut in. A video queued earlier than this one goes first.
+    """A photo render can cut in. A send does not, because it has its own queue.
+    A video queued earlier than this one goes first.
     A video queued later waits until this one finishes.
     """
 
     current = session.get(Job, job_id)
-    waiting = select(Job.id).where(Job.status == "queued", Job.id != job_id)
+    waiting = select(Job.id).where(
+        Job.status == "queued", Job.id != job_id, Job.kind.in_(RENDER_KINDS)
+    )
     other = session.scalar(waiting.where(Job.kind != "video").limit(1))
     if other is not None or current is None:
         return other is not None

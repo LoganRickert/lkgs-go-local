@@ -40,13 +40,13 @@ A video uses the same focus, depth, color, and layers as a photo. Those controls
 
 The first frame is ready before the clip is rendered, so you can frame it. Save renders the whole clip. Changing the start or the rotation builds a new first frame. Focus, depth, and the end time stay as you saved them, and Save queues the clip again.
 
-Only one video renders at a time. Another video waits until it finishes. A photo can be prepared between frames, and the video then continues. The line under Output shows the frame and the time left, or that the video is waiting and its place in line. Refresh keeps that line. It does not add a second banner above Framing. Cancel Render stops a running or waiting render.
+Only one video renders at a time. Another video waits until it finishes. A photo can be prepared between frames, and the video then continues. Sending to a device uses a separate queue, so a display or a sync does not wait for the render and does not pause it. The line under Output shows the frame and the time left, or that the video is waiting and its place in the render line. Refresh keeps that line. It does not add a second banner above Framing. Cancel Render stops a running or waiting render.
 
 Download Video is off while that video is rendering. When a new render is only waiting, Download Video saves the last finished file. The file is an mp4. A photo with a custom sidecar still downloads as a zip. How the frames are packed for the Go is in [quilts.md](quilts.md).
 
 ## Details
 
-Title, description, and tags are library fields. Unique Name on Device makes Sync Photo or Sync Video use its own filename, so a later sync overwrites that file instead of a shared `slot_` name. Display Photo, Display Video, and playlists still use the `display_` names in [getm.md](getm.md). Playlist checkboxes add or remove the photo. They do not publish by themselves.
+Title, description, and tags are library fields. A video also has Volume at the bottom of this section. It shifts the soundtrack from -60 dB to 10 dB, and a new video starts at -5 dB. Unique Name on Device makes Sync Photo or Sync Video use its own filename, so a later sync overwrites that file instead of a shared `slot_` name. Display Photo, Display Video, and playlists still use the `display_` names in [getm.md](getm.md). Playlist checkboxes add or remove the photo. They do not publish by themselves.
 
 ## Output
 

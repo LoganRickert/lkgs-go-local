@@ -284,6 +284,10 @@ def audio_stream(settings: Settings, path: Path) -> int | None:
     return None
 
 
+def clamp_gain(value: float) -> float:
+    return min(max(float(value), -60.0), 10.0)
+
+
 def attach_source_audio(
     settings: Settings,
     video: Path,
@@ -291,6 +295,7 @@ def attach_source_audio(
     start: float,
     end: float,
     dest: Path,
+    gain_db: float = -5.0,
 ) -> None:
     """Keep the clip's soundtrack on the quilt. A silent source stays picture only."""
 
@@ -322,6 +327,8 @@ def attach_source_audio(
             f"1:{stream}",
             "-c:v",
             "copy",
+            "-filter:a",
+            f"volume={clamp_gain(gain_db):.1f}dB",
             "-c:a",
             "aac",
             "-ac",

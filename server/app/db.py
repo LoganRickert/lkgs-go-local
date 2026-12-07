@@ -80,6 +80,8 @@ def _ensure_columns(engine) -> None:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN video_frame INTEGER NOT NULL DEFAULT 0")
         if photo_rows and "video_status" not in photo_names:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN video_status VARCHAR(16) NOT NULL DEFAULT ''")
+        if photo_rows and "audio_gain_db" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN audio_gain_db FLOAT NOT NULL DEFAULT -5")
 
 
 def session_scope(factory: sessionmaker[Session]) -> Iterator[Session]:

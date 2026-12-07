@@ -8,9 +8,16 @@ import { GoCanvas } from "../components/GoCanvas";
 import { LayerCard } from "../components/LayerCard";
 import { useStatus } from "../status";
 
-function videoWaitText(job: { id: number; message: string }, jobs: { id: number; status: string }[]): string {
+const RENDER_KINDS = new Set(["depth", "quilt", "video"]);
+
+function videoWaitText(
+  job: { id: number; message: string },
+  jobs: { id: number; status: string; kind: string }[],
+): string {
   const frame = job.message.startsWith("Frame ") ? job.message.split(",")[0] : "";
-  const place = jobs.filter((item) => item.status === "queued" && item.id <= job.id).length;
+  const place = jobs.filter(
+    (item) => item.status === "queued" && RENDER_KINDS.has(item.kind) && item.id <= job.id,
+  ).length;
   const line = place > 0 ? `${place} in line` : "";
   if (frame && line) return `Waiting. ${frame}, ${line}`;
   if (frame) return `Waiting. ${frame}`;
@@ -689,6 +696,22 @@ export function EditorPage() {
                   </label>
                 ))}
               </fieldset>
+              {photo.media_type === "video" && (
+                <label>
+                  <span className="label-row">
+                    <span>Volume</span>
+                    <span className="muted">{Math.round(photo.audio_gain_db ?? -5)} dB</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={-60}
+                    max={10}
+                    step={1}
+                    value={Math.min(Math.max(Math.round(photo.audio_gain_db ?? -5), -60), 10)}
+                    onChange={(event) => update({ audio_gain_db: Number(event.target.value) })}
+                  />
+                </label>
+              )}
             </div>
           </section>
           {!uploadedQuilt && <section className="panel" aria-labelledby="adjustments-heading">
@@ -830,6 +853,7 @@ function payload(photo: Photo) {
     clip_start: photo.clip_start ?? 0,
     clip_end: photo.clip_end ?? 0,
     video_rotation: photo.video_rotation ?? 0,
+    audio_gain_db: photo.audio_gain_db ?? -5,
     layers: photo.layers,
     playlist_ids: photo.playlist_ids,
   };

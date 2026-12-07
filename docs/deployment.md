@@ -43,9 +43,11 @@ Video Resolution uses the same 4k, 3k, 2k, and 1k quilt sizes, and it defaults t
 
 ## Depth Models
 
-The first depth job downloads Depth Anything V2 into `/data/models`. The default is the Small model on CPU. Base and Large are in Settings. One worker runs one job at a time, so a batch of uploads waits in line. Changing the model takes effect on the next job. When the depth map is ready, that same job renders the first quilt with the defaults: fit to screen, the estimated focus, and Default Photo Depth. A video's first frame uses Default Video Depth instead. Saving the photo later replaces that quilt.
+The first depth job downloads Depth Anything V2 into `/data/models`. The default is the Small model on CPU. Base and Large are in Settings. Depth, quilt, and video renders share one worker, so a batch of photos waits in that line. Sending to a device is a second worker. A display, a sync, or a playlist publish does not wait for a render, and a render does not wait for a send. Changing the model takes effect on the next render. When the depth map is ready, that same job renders the first quilt with the defaults: fit to screen, the estimated focus, and Default Photo Depth. A video's first frame uses Default Video Depth instead. Saving the photo later replaces that quilt.
 
-A video's first frame is that same depth job. Save is what renders the rest of the clip. Only one video render runs at a time. A second video waits. A photo or a send can run between frames, and the video then continues ahead of any video that was queued later. `ffmpeg` and `ffprobe` come from `PATH`. `LKGS_FFMPEG` and `LKGS_FFPROBE` can point at other binaries.
+The home page lists both queues. Cancel stops a job that is still waiting. A running video or send stops too. A depth or quilt that has already started finishes that step.
+
+A video's first frame is that same depth job. Save is what renders the rest of the clip. Only one video render runs at a time. A second video waits. A photo can run between frames, and the video then continues ahead of any video that was queued later. A send keeps going on the device worker while that render continues. `ffmpeg` and `ffprobe` come from `PATH`. `LKGS_FFMPEG` and `LKGS_FFPROBE` can point at other binaries.
 
 ## Local Development
 

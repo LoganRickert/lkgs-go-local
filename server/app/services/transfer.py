@@ -53,6 +53,7 @@ def export_playlist(session: Session, playlist: Playlist, include_photos: bool) 
             "unique_on_device": photo.unique_on_device,
             "output_format": photo.output_format,
             "media_type": photo.media_type,
+            "audio_gain_db": photo.audio_gain_db,
             "layers": [_layer_dict(layer) for layer in photo.layers],
         }
         items.append(entry)
@@ -247,6 +248,7 @@ def _photo_from_zip(
         unique_on_device=bool(raw.get("unique_on_device")),
         output_format=raw.get("output_format"),
         depth_status="done" if raw.get("media_type") == "quilt" else "queued",
+        audio_gain_db=min(max(float(raw.get("audio_gain_db") if raw.get("audio_gain_db") is not None else -5), -60.0), 10.0),
     )
     session.add(photo)
     session.flush()
