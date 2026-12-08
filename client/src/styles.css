@@ -342,6 +342,9 @@ h2 label:not(.checks) {
   align-items: center;
 }
 .spread { justify-content: space-between; }
+.output-times { align-items: baseline; }
+.output-times p { margin: 0; max-width: 48%; }
+.output-times p:last-child { text-align: right; }
 .cluster { justify-content: flex-start; align-items: baseline; }
 .muted { color: var(--muted); }
 .error { color: var(--danger); margin: 0; }
@@ -998,6 +1001,8 @@ input[type="color"] { padding: 0.25rem; }
   gap: 0.5rem;
 }
 .working-row .notice { flex: 1; }
+.working-stack { display: grid; gap: 0.5rem; }
+.send-progress { width: 100%; }
 
 .gate {
   min-height: 100vh;

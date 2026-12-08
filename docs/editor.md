@@ -38,9 +38,9 @@ Move selects a layer so it can be dragged. The handle at the bottom right resize
 
 A video uses the same focus, depth, color, and layers as a photo. Those controls apply to every frame. Start and End are the clip, in seconds. Rotation is 0, 90, 180, or 270 degrees.
 
-The first frame is ready before the clip is rendered, so you can frame it. Save renders the whole clip. Changing the start or the rotation builds a new first frame. Focus, depth, and the end time stay as you saved them, and Save queues the clip again.
+The first frame is ready before the clip is rendered, so you can frame it. Save stores the settings and refreshes that first frame height map. Render, to the right of Save, builds the video that is sent to the Go. Changing the start or the rotation builds a new first frame when you save. Focus, depth, and the end time stay as you saved them until you render.
 
-Frame Skip is how many frames pass between height maps. A new video uses half the frame rate, so 12 fps starts at 6 and 24 fps starts at 12. A video that already has a skip keeps it.
+Frame Skip is how many frames pass between height maps. A new video uses a quarter of the frame rate, so 12 fps starts at 3 and 24 fps starts at 6. A video that already has a skip keeps it.
 
 Only one video renders at a time. Another video waits until it finishes. A photo can be prepared between frames, and the video then continues. Sending to a device uses a separate queue, so a display or a sync does not wait for the render and does not pause it. The line under Output shows the frame and the time left, or that the video is waiting and its place in the render line. Refresh keeps that line. It does not add a second banner above Framing. Cancel Render stops a running or waiting render.
 
@@ -48,19 +48,21 @@ Download Video is off while that video is rendering. When a new render is only w
 
 ## Details
 
-Title, description, and tags are library fields. A video also has Volume at the bottom of this section. It shifts the soundtrack from -60 dB to 10 dB, and a new video starts at -25 dB. Apply Audio to Existing File writes that volume onto the saved video and leaves the picture alone. Save still renders the whole clip. Configure VR is under that slider for a video, and in this section for a photo. It marks the item Side by Side, Left Right or Top Down, and which eye comes first. Depth runs again. Add to Playlists is below Configure VR. It opens the list of playlists. Save in that dialog updates membership only, and leaves framing, depth, volume, and the rest of the editor as they are. Sync Photo, Sync Video, and playlists use the `display_` names in [getm.md](getm.md).
+Title, description, and tags are library fields. A video also has Volume at the bottom of this section. It shifts the soundtrack from -60 dB to 10 dB, and a new video starts at -25 dB. Apply Audio to Existing File writes that volume onto the saved video and leaves the picture alone. Save does not render the clip. Render does. Configure VR is under that slider for a video, and in this section for a photo. It marks the item Side by Side, Left Right or Top Down, and which eye comes first. Depth runs again. Add to Playlists is below Configure VR. It opens the list of playlists. Save in that dialog updates membership only, and leaves framing, depth, volume, and the rest of the editor as they are. Sync Photo and Sync Video use a unique filename when Unique Name on Device is on. Otherwise they use the `display_` names in [getm.md](getm.md). Playlists keep those `display_` names.
 
 ## Output
 
-Save and Send show an icon and a label. Download is an icon: Download Quilt for a photo, Download Video for a video. Send opens the device list and the buttons below. A video also shows Video Size under those buttons. It is the finished mp4, including the one a queued render will replace. Each button has a title that says what it does.
+Save and Send show an icon and a label. A video also has Render to the right of Save. It builds the mp4. Download is an icon: Download Quilt for a photo, Download Video for a video. The bottom of this section shows when the video was last saved, on the left, and last rendered, on the right. Send opens the device list and the buttons below. A video also shows Video Size under those buttons. It is the finished mp4, including the one a queued render will replace. Each button has a title that says what it does.
 
 Pick a device, then:
 
 | Control | What it sends |
 | --- | --- |
-| Sync Photo | One image named `display_qs11x6a0.56`, and the deck that plays it. No sidecar. On a video this is the current frame, so focus can be checked without playing the clip. |
-| Sync Video | One mp4 named `display_video_qs11x6a0.56.mp4`, and the deck that plays it. |
-| Sync Display | The same file, and it sends the deck and `currentlyPlaying.json` again. |
+| Sync Photo | One image, and the deck that plays it. No sidecar. The name is `display_qs11x6a0.56`, or the unique name when Unique Name on Device is on. On a video this is the current frame, so focus can be checked without playing the clip. |
+| Sync Video | One mp4, and the deck that plays it. The name is `display_video_qs11x6a0.56.mp4`, or the unique name when Unique Name on Device is on. |
+| Sync Playlist | The same file, and it sends the deck and `currentlyPlaying.json` again. |
+
+Sync Video stays on Sending until the Go has taken every byte. The status shows the percent, and a bar fills as the file goes out. A large video can take several minutes. The screen changes after that download, when the player restarts.
 
 Save the photo or video before sending it. The quilt has to exist. Saving an item that is already on the display, or already in the playlist that is playing, uploads only the new file.
 

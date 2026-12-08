@@ -683,7 +683,7 @@ def test_display_photo_uses_display_not_slot_001(monkeypatch):
         quilt_path=str(quilt),
         sidecar_path=str(sidecar),
         device_basename="slot_003_qs11x6a0.56.jpg",
-        unique_on_device=True,
+        unique_on_device=False,
         depth_status="done",
     )
     session.add(photo)
@@ -727,6 +727,65 @@ def test_display_photo_uses_display_not_slot_001(monkeypatch):
     assert sent == ["display_qs11x6a0.56.jpg", DECK_NAME, TOOLKIT_NAME]
     for job in (quiet, shown, saved, fresh):
         job.status = "done"
+    session.commit()
+    session.close()
+
+
+def test_sync_photo_and_sync_video_use_the_unique_name(monkeypatch):
+    from app.models import Device, Photo
+    from app.services.jobs import enqueue
+    from app.services.protocol import DeviceReply
+    from app.services.publish import _solo_basename, publish_single
+
+    sent: list[str] = []
+
+    class FakeClient:
+        def __init__(self, ip: str, timeout: float = 8.0) -> None:
+            self.ip = ip
+
+        def getm(self, url: str) -> DeviceReply:
+            sent.append(url.rsplit("/", 1)[-1])
+            return DeviceReply({"ack": 0})
+
+        def call(self, cmd: str, val=None) -> DeviceReply:
+            return DeviceReply({"ack": 0})
+
+    monkeypatch.setattr("app.services.publish.GoClient", FakeClient)
+    monkeypatch.setattr("app.services.publish.wait_for_fetch", lambda *args, **kwargs: True)
+    monkeypatch.setattr("app.services.publish._pause", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.services.publish._wait_ready", lambda *args, **kwargs: None)
+
+    app = create_app()
+    settings = app.state.settings
+    video = settings.library_dir / "clip.mp4"
+    video.parent.mkdir(parents=True, exist_ok=True)
+    video.write_bytes(b"video")
+    session = app.state.session_factory()
+    photo = Photo(
+        title="Clip",
+        media_type="video",
+        quilt_path=str(video),
+        unique_on_device=True,
+        depth_status="done",
+    )
+    device = Device(ip="10.0.0.9", label="Go")
+    session.add_all([photo, device])
+    session.flush()
+    first_job = enqueue(session, "display", photo_id=photo.id, device_id=device.id, force=True, message="Queued")
+    publish_single(session, settings, first_job)
+    assert sent[0].endswith("_qs11x6a0.56.mp4")
+    assert not sent[0].startswith("display")
+    assert photo.device_basename == sent[0]
+    first = sent[0]
+    first_job.status = "done"
+    sent.clear()
+    again = enqueue(session, "display", photo_id=photo.id, device_id=device.id, force=True, message="Queued")
+    publish_single(session, settings, again)
+    assert sent[0] == first
+    still = _solo_basename(session, photo, still=True)
+    assert still.endswith("_qs11x6a0.56.jpg")
+    assert still[:-4] == first[:-4]
+    again.status = "done"
     session.commit()
     session.close()
 

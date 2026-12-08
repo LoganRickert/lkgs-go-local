@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { api, type Device, type Playlist } from "../api";
 import { useStatus } from "../status";
+import { SendMeter } from "../components/SendMeter";
 import { watchJob } from "../watchJob";
 
 type Probe = { ok?: boolean; ack?: number; val?: unknown; error?: string };
@@ -111,6 +112,7 @@ export function DevicePage() {
   const [playlistId, setPlaylistId] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [sending, setSending] = useState<"" | "play" | "sync">("");
+  const [sendProgress, setSendProgress] = useState<{ sent: number; total: number } | null>(null);
   const [phase, setPhase] = useState("");
   const [sendError, setSendError] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
@@ -233,16 +235,19 @@ export function DevicePage() {
             <button type="button" className="secondary" onClick={() => publish(true)} disabled={sending !== ""}>Sync Playlist</button>
           </div>
           {(sending || phase) && !sendError && (
-            <div className="working-row">
-              <p className={sending ? "notice working" : "notice ok"} role="status">
-                {sending && <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />}
-                {phase}
-              </p>
-              {sending && (
-                <button type="button" className="secondary" onClick={() => { cancelSend.current = true; setPhase("Cancelling"); setStatus("Cancelling"); }}>
-                  Cancel
-                </button>
-              )}
+            <div className="working-stack">
+              <div className="working-row">
+                <p className={sending ? "notice working" : "notice ok"} role="status">
+                  {sending && <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />}
+                  {phase}
+                </p>
+                {sending && (
+                  <button type="button" className="secondary" onClick={() => { cancelSend.current = true; setPhase("Cancelling"); setStatus("Cancelling"); }}>
+                    Cancel
+                  </button>
+                )}
+              </div>
+              {sendProgress && <SendMeter sent={sendProgress.sent} total={sendProgress.total} />}
             </div>
           )}
           {sendError && <p className="notice bad" role="alert">{sendError}</p>}
@@ -335,7 +340,11 @@ export function DevicePage() {
       const outcome = await watchJob(job.job_id, (message) => {
         setPhase(message);
         setStatus(message);
-      }, { cancelled: () => cancelSend.current, alive: () => alive.current });
+      }, {
+        cancelled: () => cancelSend.current,
+        alive: () => alive.current,
+        onProgress: (sent, total) => setSendProgress(total > 0 ? { sent, total } : null),
+      });
       if (outcome === "cancelled") {
         setPhase("Cancelled");
         setStatus("Cancelled");
@@ -346,7 +355,10 @@ export function DevicePage() {
       setPhase("");
       setStatus(message);
     } finally {
-      if (alive.current) setSending("");
+      if (alive.current) {
+        setSending("");
+        setSendProgress(null);
+      }
     }
   }
 }

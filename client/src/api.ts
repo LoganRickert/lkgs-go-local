@@ -68,6 +68,8 @@ export type Photo = {
   audio_gain_db: number;
   video_frame: number;
   video_status: string;
+  saved_at: string | null;
+  rendered_at: string | null;
   has_quilt: boolean;
   queue_position: number | null;
   created_at: string;
@@ -149,6 +151,8 @@ export type Job = {
   device_label?: string;
   message: string;
   error: string;
+  sent_bytes?: number | null;
+  total_bytes?: number | null;
 };
 
 export type Settings = {

@@ -1,16 +1,24 @@
-import { Box, Download, Image as ImageIcon, Loader2, Maximize, Monitor, MoveHorizontal, RotateCcw, RotateCw, Save } from "lucide-react";
+import { Box, Clapperboard, Download, Image as ImageIcon, Loader2, Maximize, Monitor, MoveHorizontal, RotateCcw, RotateCw, Save } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, type Layer, type Photo, type Playlist } from "../api";
 import type { Grade } from "../grade";
 import { isVr180 } from "../project";
 import { DepthView } from "../components/DepthView";
+import { SendMeter } from "../components/SendMeter";
 import { GoCanvas } from "../components/GoCanvas";
 import { LayerCard } from "../components/LayerCard";
 import { SecondsInput, WholeNumberInput } from "../components/SecondsInput";
 import { useStatus } from "../status";
 
 const RENDER_KINDS = new Set(["depth", "quilt", "video"]);
+
+function whenText(value: string | null | undefined): string {
+  if (!value) return "Not yet";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "Not yet";
+  return date.toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+}
 
 function videoWaitText(
   job: { id: number; message: string },
@@ -29,7 +37,7 @@ function videoWaitText(
 
 function defaultFrameSkip(fps: number): number {
   const rate = Math.min(60, Math.max(1, Math.round(fps)));
-  return Math.min(240, Math.max(1, Math.round(rate / 2)));
+  return Math.min(240, Math.max(1, Math.floor((rate + 2) / 4)));
 }
 
 function fileSize(bytes: number): string {
@@ -77,7 +85,7 @@ export function EditorPage() {
   const [showFocus, setShowFocus] = useState(true);
   const [activeLayer, setActiveLayer] = useState<number | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"" | "save" | "display" | "rotate" | "audio" | "depth">("");
+  const [busy, setBusy] = useState<"" | "save" | "render" | "display" | "rotate" | "audio" | "depth">("");
   const [syncDisplay, setSyncDisplay] = useState(false);
   const [showVr, setShowVr] = useState(false);
   const [playlistQuery, setPlaylistQuery] = useState("");
@@ -88,6 +96,7 @@ export function EditorPage() {
   const [videoBytes, setVideoBytes] = useState<number | null>(null);
   const [videoFps, setVideoFps] = useState<number | null>(null);
   const [phase, setPhase] = useState("");
+  const [sendProgress, setSendProgress] = useState<{ sent: number; total: number } | null>(null);
   const [renderMessage, setRenderMessage] = useState("");
   const [renderJobId, setRenderJobId] = useState<number | null>(null);
   const [renderPhase, setRenderPhase] = useState("");
@@ -226,7 +235,7 @@ export function EditorPage() {
 
   const depthMax = 200;
   const uploadedQuilt = photo?.media_type === "quilt";
-  const showVideoProgress = photo?.media_type === "video" && (photo.video_status === "rendering" || busy === "save");
+  const showVideoProgress = photo?.media_type === "video" && (photo.video_status === "rendering" || busy === "render");
   const waiting = photo && !uploadedQuilt && photo.depth_status !== "done" && (photo.depth_status === "failed" || !showVideoProgress);
   const body = useMemo(() => photo && payload(photo), [photo]);
 
@@ -288,9 +297,15 @@ export function EditorPage() {
         setPhase(job.message);
         setStatus(job.message);
       }
+      if (job.sent_bytes != null && job.total_bytes) {
+        setSendProgress({ sent: job.sent_bytes, total: job.total_bytes });
+      } else {
+        setSendProgress(null);
+      }
       if (job.status === "done") return "done";
       if (job.status === "failed" || job.error) throw new Error(job.error || "The job failed");
-      await new Promise((resolve) => window.setTimeout(resolve, 3000));
+      const delay = job.total_bytes ? 1000 : 3000;
+      await new Promise((resolve) => window.setTimeout(resolve, delay));
     }
     throw new Error("The job is still running");
   }
@@ -308,7 +323,7 @@ export function EditorPage() {
     setStatus("Cancelling");
     try {
       await api.cancelJob(jobId);
-      if (busy !== "save") {
+      if (busy !== "save" && busy !== "render") {
         setPhoto(await api.photo(id));
         setRenderMessage("");
         setRenderJobId(null);
@@ -378,7 +393,66 @@ export function EditorPage() {
     }
   }
 
+  async function saveVideo(render: boolean) {
+    if (!body) return;
+    setBusy(render ? "render" : "save");
+    saving.current = true;
+    cancelRequested.current = false;
+    setError("");
+    try {
+      setPhase("Saving");
+      setStatus("Saving");
+      const saved = await api.savePhoto(id, body);
+      setPhoto(saved);
+      if (saved.depth_status === "queued" || saved.depth_status === "running") {
+        const jobs = await api.jobs(true);
+        const depth = jobs.filter((job) => job.photo_id === id && job.kind === "depth").at(-1);
+        if (depth && (depth.status === "queued" || depth.status === "running")) {
+          setPhase("Preparing the frame");
+          setStatus("Preparing the frame");
+          activeJob.current = depth.id;
+          const frame = await waitForJob(depth.id, 30 * 60 * 1000);
+          activeJob.current = null;
+          if (frame === "cancelled") {
+            setPhoto(await api.photo(id));
+            setStatus("Cancelled");
+            return;
+          }
+          setPhoto(await api.photo(id));
+        }
+      }
+      if (!render) {
+        setStatus("Saved");
+        return;
+      }
+      setPhase("Rendering");
+      setStatus("Rendering");
+      const job = await api.render(id);
+      activeJob.current = job.job_id;
+      const outcome = await waitForJob(job.job_id, 6 * 60 * 60 * 1000);
+      activeJob.current = null;
+      setPhoto(await api.photo(id));
+      setStatus(outcome === "cancelled" ? "Cancelled" : "Rendered");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : render ? "Render failed" : "Save failed";
+      setError(message);
+      setStatus(message);
+    } finally {
+      saving.current = false;
+      setBusy("");
+      setPhase("");
+    }
+  }
+
+  async function onRender() {
+    await saveVideo(true);
+  }
+
   async function onSave() {
+    if (photo?.media_type === "video") {
+      await saveVideo(false);
+      return;
+    }
     setBusy("save");
     saving.current = true;
     try {
@@ -421,6 +495,22 @@ export function EditorPage() {
         setError("Save the photo before sending it");
         return;
       }
+      if (photo.media_type === "video" && body) {
+        saving.current = true;
+        try {
+          setPhase("Saving");
+          setStatus("Saving");
+          const saved = await api.savePhoto(id, body);
+          setPhoto(saved);
+          if (!saved.has_quilt) {
+            setError("Render the video before sending it");
+            setStatus("Render the video before sending it");
+            return;
+          }
+        } finally {
+          saving.current = false;
+        }
+      }
       setPhase("Syncing");
       setStatus("Syncing");
       const job = await api.displayPhoto(id, deviceId, syncDisplay);
@@ -436,6 +526,7 @@ export function EditorPage() {
       activeJob.current = null;
       setBusy("");
       setPhase("");
+      setSendProgress(null);
     }
   }
 
@@ -475,6 +566,7 @@ export function EditorPage() {
       activeJob.current = null;
       setBusy("");
       setPhase("");
+      setSendProgress(null);
     }
   }
 
@@ -623,7 +715,13 @@ export function EditorPage() {
               <div className="actions">
                 <button
                   type="button"
-                  title={uploadedQuilt ? "Save the library details. The quilt file stays as it was uploaded." : "Save this photo and build the quilt."}
+                  title={
+                    photo.media_type === "video"
+                      ? "Save these settings and the first frame height map."
+                      : uploadedQuilt
+                        ? "Save the library details. The quilt file stays as it was uploaded."
+                        : "Save this photo and build the quilt."
+                  }
                   onClick={onSave}
                   disabled={busy !== ""}
                   aria-busy={busy === "save"}
@@ -631,12 +729,24 @@ export function EditorPage() {
                   <Save size={18} strokeWidth={1.75} aria-hidden="true" />
                   Save
                 </button>
+                {photo.media_type === "video" && (
+                  <button
+                    type="button"
+                    title="Render the video that is sent to the device."
+                    onClick={onRender}
+                    disabled={busy !== ""}
+                    aria-busy={busy === "render"}
+                  >
+                    <Clapperboard size={18} strokeWidth={1.75} aria-hidden="true" />
+                    Render
+                  </button>
+                )}
                 {photo.media_type === "video" && (renderPhase === "running" || (photo.video_status === "rendering" && renderPhase !== "queued") || !photo.has_quilt) ? (
                   <button
                     type="button"
                     className="secondary icon-button pin-end"
                     disabled
-                    title={photo.has_quilt ? "Download is available when this render is waiting or finished." : "Save the video before downloading it."}
+                    title={photo.has_quilt ? "Download is available when this render is waiting or finished." : "Render the video before downloading it."}
                     aria-label="Download Video"
                   >
                     <Download size={18} strokeWidth={1.75} aria-hidden="true" />
@@ -699,7 +809,7 @@ export function EditorPage() {
                         onChange={(event) => setSyncDisplay(event.target.checked)}
                         disabled={busy !== ""}
                       />
-                      Sync Display
+                      Sync Playlist
                     </label>
                   </div>
                   {photo.media_type === "video" && (
@@ -710,26 +820,29 @@ export function EditorPage() {
                   )}
                 </div>
               )}
-              {(busy === "save" || busy === "display" || busy === "rotate" || busy === "depth") && phase && (
-                <div className="working-row">
-                  <p className="notice working" role="status">
-                    <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />
-                    {phase}
-                  </p>
-                  {busy === "display" && (
-                    <button type="button" className="secondary" title="Stop this send." onClick={onCancel}>
-                      Cancel
-                    </button>
-                  )}
-                  {busy === "save" && photo.media_type === "video" && (
-                    <button type="button" className="secondary" title="Stop this video render." onClick={onCancelRender}>
-                      Cancel Render
-                    </button>
-                  )}
+              {(busy === "save" || busy === "render" || busy === "display" || busy === "rotate" || busy === "depth") && phase && (
+                <div className="working-stack">
+                  <div className="working-row">
+                    <p className="notice working" role="status">
+                      <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />
+                      {phase}
+                    </p>
+                    {busy === "display" && (
+                      <button type="button" className="secondary" title="Stop this send." onClick={onCancel}>
+                        Cancel
+                      </button>
+                    )}
+                    {busy === "render" && photo.media_type === "video" && (
+                      <button type="button" className="secondary" title="Stop this video render." onClick={onCancelRender}>
+                        Cancel Render
+                      </button>
+                    )}
+                  </div>
+                  {sendProgress && <SendMeter sent={sendProgress.sent} total={sendProgress.total} />}
                 </div>
               )}
               {error && <p className="error" role="alert">{error}</p>}
-              {photo.media_type === "video" && photo.video_status === "rendering" && busy !== "save" && (
+              {photo.media_type === "video" && photo.video_status === "rendering" && busy !== "save" && busy !== "render" && (
                 <div className="working-row">
                   <p className="notice working" role="status">
                     <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />
@@ -738,6 +851,12 @@ export function EditorPage() {
                   <button type="button" className="secondary" title="Stop this video render." onClick={onCancelRender}>
                     Cancel Render
                   </button>
+                </div>
+              )}
+              {photo.media_type === "video" && (
+                <div className="spread output-times">
+                  <p className="muted">Saved {whenText(photo.saved_at)}</p>
+                  <p className="muted">Rendered {whenText(photo.rendered_at)}</p>
                 </div>
               )}
             </div>
@@ -866,7 +985,6 @@ export function EditorPage() {
                 <input type="checkbox" checked={photo.unique_on_device} onChange={(event) => update({ unique_on_device: event.target.checked })} />
                 Unique Name on Device
               </label>
-              {photo.unique_on_device && <p className="muted">Unique files stay on the Go. The device cannot delete them.</p>}
               <label className="checks">
                 <input
                   type="checkbox"

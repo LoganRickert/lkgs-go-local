@@ -4,8 +4,10 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -28,26 +30,137 @@ from app.services.library_store import ensure_basename
 from app.services.protocol import GoClient, ProtocolError, local_address
 
 PLAYER_RESTART_SECONDS = 15.0
-FETCHES: dict[str, int] = {}
+STALL_SECONDS = 60.0
+_lock = threading.Lock()
 
 
-def note_fetch(name: str) -> None:
-    FETCHES[name] = FETCHES.get(name, 0) + 1
+@dataclass
+class Transfer:
+    total: int
+    sent: int = 0
+    started: bool = False
+    done: bool = False
+
+
+TRANSFERS: dict[str, Transfer] = {}
+_JOBS: dict[int, str] = {}
 
 
 def clear_fetch(name: str) -> None:
-    FETCHES.pop(name, None)
+    with _lock:
+        TRANSFERS.pop(name, None)
 
 
-def wait_for_fetch(name: str, timeout: float, session: Session | None = None, job: Job | None = None) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if session is not None and job is not None:
-            _stop_if_cancelled(session, job)
-        if FETCHES.get(name, 0) > 0:
-            return True
-        time.sleep(0.1)
-    return False
+def begin_transfer(name: str, total: int) -> None:
+    with _lock:
+        current = TRANSFERS.get(name)
+        if current is None or current.done or current.total != total:
+            TRANSFERS[name] = Transfer(total=max(int(total), 0), started=True)
+        else:
+            current.started = True
+
+
+def advance_transfer(name: str, sent: int, complete: bool) -> None:
+    """Record bytes the server has handed to the socket. complete means this response reached the end of the file."""
+
+    with _lock:
+        current = TRANSFERS.get(name)
+        if current is None:
+            return
+        current.started = True
+        if current.total <= 0:
+            current.sent = 0
+            current.done = complete
+            return
+        current.sent = min(max(current.sent, int(sent)), current.total)
+        if complete or current.sent >= current.total:
+            current.sent = current.total
+            current.done = True
+
+
+def transfer_state(name: str) -> Transfer | None:
+    with _lock:
+        current = TRANSFERS.get(name)
+        if current is None:
+            return None
+        return Transfer(total=current.total, sent=current.sent, started=current.started, done=current.done)
+
+
+def bind_transfer(job_id: int, name: str) -> None:
+    with _lock:
+        _JOBS[job_id] = name
+
+
+def unbind_transfer(job_id: int) -> None:
+    with _lock:
+        _JOBS.pop(job_id, None)
+
+
+def transfer_progress(job_id: int) -> tuple[int, int] | None:
+    with _lock:
+        name = _JOBS.get(job_id)
+        if not name:
+            return None
+        current = TRANSFERS.get(name)
+        if current is None or not current.started or current.total <= 0:
+            return None
+        return current.sent, current.total
+
+
+def wait_for_fetch(
+    name: str,
+    timeout: float,
+    session: Session | None = None,
+    job: Job | None = None,
+    stall_seconds: float = STALL_SECONDS,
+) -> bool:
+    """Wait until the device has taken every byte, not merely opened the URL."""
+
+    label = job.message if job is not None else ""
+    if job is not None:
+        bind_transfer(job.id, name)
+    start_deadline = time.monotonic() + timeout
+    last_sent = -1
+    last_change = time.monotonic()
+    last_bucket = -1
+    try:
+        while True:
+            if session is not None and job is not None:
+                _stop_if_cancelled(session, job)
+            current = transfer_state(name)
+            now = time.monotonic()
+            if current is None or not current.started:
+                if now >= start_deadline:
+                    return False
+            else:
+                if current.sent != last_sent:
+                    last_sent = current.sent
+                    last_change = now
+                if job is not None and session is not None and current.total > 0:
+                    percent = min(100, int(current.sent * 100 / current.total))
+                    bucket = percent if percent in {0, 100} else percent // 5 * 5
+                    if bucket != last_bucket:
+                        last_bucket = bucket
+                        job.message = f"{label}, {percent}%"
+                        session.commit()
+                if current.done:
+                    return True
+                if now - last_change >= stall_seconds:
+                    return False
+            time.sleep(0.25)
+    finally:
+        if job is not None:
+            unbind_transfer(job.id)
+
+
+def _fetch_or_fail(session: Session, job: Job, name: str, url: str) -> None:
+    if wait_for_fetch(name, timeout=90.0, session=session, job=job):
+        return
+    state = transfer_state(name)
+    if state is not None and state.started and state.sent > 0 and not state.done and state.total > 0:
+        percent = min(99, int(state.sent * 100 / state.total))
+        raise ProtocolError(f"the Go stopped downloading {name} at {percent}%")
+    raise ProtocolError(f"the Go accepted {name} and never downloaded {url}")
 
 
 def _stop_if_cancelled(session: Session, job: Job) -> None:
@@ -209,8 +322,7 @@ def publish_playlist(session: Session, settings: Settings, job: Job) -> None:
         _log(session, device.id, "getm", {"name": name, "ack": reply.ack, "ok": reply.ok})
         if not reply.ok:
             raise ProtocolError(f"the Go rejected {name} (ack {reply.ack})")
-        if not wait_for_fetch(name, timeout=90.0, session=session, job=job):
-            raise ProtocolError(f"the Go accepted {name} and never downloaded {url}")
+        _fetch_or_fail(session, job, name, url)
         record.settings_hash = digest
         record.photo_id = photo_id
         record.uploaded_at = datetime.now(timezone.utc)
@@ -242,12 +354,12 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
 
         image_path, sidecar_path = render_video_frame(session, settings, photo)
         source = str(image_path)
-        basename = _still_basename(sidecar_path)
+        basename = _solo_basename(session, photo, still=True, sidecar=sidecar_path)
     else:
         if not photo.quilt_path:
             raise RuntimeError("save the photo before displaying it")
         source = photo.quilt_path
-        basename = _display_basename(photo)
+        basename = _solo_basename(session, photo, still=False)
     _place(settings, source, basename, upside_down=device.orientation == "upside_down")
     names = [basename]
     stubs = _queue_stubs(session, settings, device, {basename})
@@ -261,8 +373,8 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
         )
     )
     # The Go weaves from the filename. The pixels are already in invertViews false order, so
-    # this send never includes basename.json. The name is display_..., not slot_001, so an
-    # older sidecar left beside slot_001 does not apply.
+    # this send never includes basename.json. The name is display_... or the unique name,
+    # not slot_001, so an older sidecar left beside slot_001 does not apply.
     # A video that is already on screen still needs the deck. Replacing the
     # mp4 without it leaves the player on the loading screen, which is what
     # happened when this video was sent a second time.
@@ -290,8 +402,7 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
         _log(session, device.id, "getm", {"name": name, "ack": reply.ack, "ok": reply.ok})
         if not reply.ok:
             raise ProtocolError(f"the Go rejected {name} (ack {reply.ack})")
-        if not wait_for_fetch(name, timeout=90.0, session=session, job=job):
-            raise ProtocolError(f"the Go accepted {name} and never downloaded {url}")
+        _fetch_or_fail(session, job, name, url)
         if name in stubs:
             record = _lookup_file(session, device.id, name)
             record.settings_hash = "black"
@@ -338,8 +449,7 @@ def publish_photo(session: Session, settings: Settings, job: Job) -> None:
         reply = client.getm(url)
         if not reply.ok:
             raise ProtocolError(f"the Go rejected {name} (ack {reply.ack})")
-        if not wait_for_fetch(name, timeout=90.0, session=session, job=job):
-            raise ProtocolError(f"the Go never downloaded {url}")
+        _fetch_or_fail(session, job, name, url)
         _pause(session, job, PLAYER_RESTART_SECONDS)
         _wait_ready(client)
         _stop_if_cancelled(session, job)
@@ -348,6 +458,20 @@ def publish_photo(session: Session, settings: Settings, job: Job) -> None:
     record.uploaded_at = datetime.now(timezone.utc)
     job.message = "Photo synced"
     session.commit()
+
+
+def _solo_basename(session: Session, photo: Photo, *, still: bool, sidecar: Path | None = None) -> str:
+    """Sync Photo and Sync Video. Unique Name keeps one file. Otherwise one display file is reused."""
+
+    if photo.unique_on_device:
+        marker = _weave_marker_path(sidecar) if still and sidecar is not None else _weave_marker(photo)
+        if not marker:
+            marker = quilt_marker()
+        suffix = ".jpg" if still else (Path(photo.quilt_path or "").suffix.lower() or ".jpg")
+        return ensure_basename(session, photo, suffix, marker)
+    if still and sidecar is not None:
+        return _still_basename(sidecar)
+    return _display_basename(photo)
 
 
 def _display_basename(photo: Photo) -> str:

@@ -76,7 +76,7 @@ If you already have a quilt, use **Upload Quilt** instead of the photo drop area
 
 Drop an MP4, M4V, MKV, or MOV on **Upload**. Photos in the same drop go first. A dialog asks which part of the video to keep. The server stores that clip and estimates depth for the first frame, so the editor can show focus and depth before the rest of the clip is rendered.
 
-Choose **Save** to render the clip. One video renders at a time. The status line shows the frame and how long is left. A second video waits. **Cancel Render** stops the one that is running or waiting. **Download Video** stays off while that render is running. If a new render is only waiting, download saves the last finished video as an MP4.
+Choose **Save** to store the settings and the first frame height map. Choose **Render**, next to Save, to build the video that is sent to the Go. One video renders at a time. The status line shows the frame and how long is left. A second video waits. **Cancel Render** stops the one that is running or waiting. **Download Video** stays off while that render is running. If a new render is only waiting, download saves the last finished video as an MP4.
 
 Open **Send**, pick the Go, and choose **Sync Video**. That plays the clip now. **Sync Photo** on a video sends the current frame instead. **Video Size**, under those buttons, is the finished file. A playlist can mix photos and videos. See the [playlist notes](docs/playlists.md).
 

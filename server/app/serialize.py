@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Activity, Device, Job, Layer, Photo, Playlist, PlaylistItem
 from app.services.library_store import parse_tags
+from app.services.publish import transfer_progress
 
 
 def stamp(value: datetime | None) -> str | None:
@@ -132,6 +133,8 @@ def photo_out(session: Session, photo: Photo, duplicate_of: int | None = None) -
         "audio_gain_db": photo.audio_gain_db,
         "video_frame": photo.video_frame,
         "video_status": photo.video_status,
+        "saved_at": stamp(photo.saved_at),
+        "rendered_at": stamp(photo.rendered_at),
         "has_quilt": bool(photo.quilt_path),
         "queue_position": position,
         "created_at": stamp(photo.created_at),
@@ -196,6 +199,7 @@ def job_out(session: Session, job: Job) -> dict:
     photo = session.get(Photo, job.photo_id) if job.photo_id else None
     playlist = session.get(Playlist, job.playlist_id) if job.playlist_id else None
     device = session.get(Device, job.device_id) if job.device_id else None
+    progress = transfer_progress(job.id)
     return {
         "id": job.id,
         "kind": job.kind,
@@ -208,6 +212,8 @@ def job_out(session: Session, job: Job) -> dict:
         "device_label": (device.label or "") if device is not None else "",
         "message": job.message,
         "error": job.error,
+        "sent_bytes": progress[0] if progress else None,
+        "total_bytes": progress[1] if progress else None,
         "created_at": stamp(job.created_at),
         "started_at": stamp(job.started_at),
         "finished_at": stamp(job.finished_at),

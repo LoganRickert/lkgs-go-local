@@ -64,7 +64,7 @@ The upload page can add a batch to one playlist. New Playlist keeps the name on 
 
 ## Videos
 
-Photos and videos are counted separately. The first photo is still `display_001_qs11x6a0.56.jpg`. The first video is `display_video_01_qs11x6a0.56.mp4`, then `display_video_02`, and so on. Sync Video, outside a playlist, uses `display_video_qs11x6a0.56.mp4`. The marker stays in the name. The video player does not weave from it. The file is already the panel picture described in [quilts.md](quilts.md).
+Photos and videos are counted separately. The first photo is still `display_001_qs11x6a0.56.jpg`. The first video is `display_video_01_qs11x6a0.56.mp4`, then `display_video_02`, and so on. Sync Video, outside a playlist, uses `display_video_qs11x6a0.56.mp4`, or the unique filename when Unique Name on Device is on. The marker stays in the name. The video player does not weave from it. The file is already the panel picture described in [quilts.md](quilts.md).
 
 Video Storage in Settings caps the rendered videos in one playlist. The default is 10 GB, and it cannot be set below 1 GB. The same cap applies to one source file at upload. Photo files are not part of that sum.
 

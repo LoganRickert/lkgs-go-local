@@ -181,10 +181,10 @@ def frame_total(start: float, end: float, fps: int) -> int:
 
 
 def default_depth_stride(fps: int) -> int:
-    """Half the frame rate, so a new video samples height about twice a second."""
+    """A quarter of the frame rate, so a new video samples height about four times a second."""
 
     rate = min(max(int(fps), 1), 60)
-    return min(240, max(1, (rate + 1) // 2))
+    return min(240, max(1, (rate + 2) // 4))
 
 
 def depth_span(index: int, total: int, stride: int) -> tuple[int, int]:
@@ -438,7 +438,12 @@ def attach_source_audio(
     *,
     discard_video: bool = True,
 ) -> None:
-    """Keep the clip's soundtrack on the quilt. A silent source stays picture only."""
+    """Keep the clip's soundtrack on the quilt. A silent source stays picture only.
+
+    The Go clocks audio at 48 kHz. A 44.1 kHz track plays fast on it, so the
+    sound buzzes and falls further behind the picture. A laptop resamples, so
+    the same file sounds right there.
+    """
 
     require_ffmpeg(settings)
     stream = audio_stream(settings, source)
@@ -472,6 +477,8 @@ def attach_source_audio(
             f"volume={clamp_gain(gain_db):.1f}dB",
             "-c:a",
             "aac",
+            "-ar",
+            "48000",
             "-ac",
             "2",
             "-b:a",

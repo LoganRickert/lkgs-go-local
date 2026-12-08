@@ -15,13 +15,14 @@ from app.services.video import ffmpeg_ready, video_codec_args
 from app.config import get_settings
 
 
-def test_default_frame_skip_is_half_the_frame_rate():
+def test_default_frame_skip_is_a_quarter_of_the_frame_rate():
     from app.services.video import default_depth_stride
 
-    assert default_depth_stride(24) == 12
-    assert default_depth_stride(12) == 6
+    assert default_depth_stride(24) == 6
+    assert default_depth_stride(12) == 3
     assert default_depth_stride(1) == 1
-    assert default_depth_stride(25) == 13
+    assert default_depth_stride(25) == 6
+    assert default_depth_stride(4) == 1
 
 
 def test_depth_samples_bracket_a_frame_and_blend():
@@ -225,7 +226,7 @@ def test_a_short_video_becomes_a_quilt_mp4(monkeypatch):
     photo = finished.json()
     assert photo["media_type"] == "video"
     assert photo["audio_gain_db"] == -25
-    assert photo["depth_stride"] == 2
+    assert photo["depth_stride"] == 1
     assert photo["depth_status"] == "queued"
 
     from app.models import Job
@@ -276,7 +277,7 @@ def test_a_short_video_becomes_a_quilt_mp4(monkeypatch):
             "-select_streams",
             "a:0",
             "-show_entries",
-            "stream=codec_type",
+            "stream=codec_type,sample_rate",
             "-of",
             "csv=p=0",
             str(quilt_path),
@@ -287,6 +288,7 @@ def test_a_short_video_becomes_a_quilt_mp4(monkeypatch):
     )
     assert audio.returncode == 0
     assert "audio" in audio.stdout
+    assert "48000" in audio.stdout
     before = quilt_path.stat().st_mtime
     louder = client.post(f"/api/photos/{photo['id']}/audio", json={"audio_gain_db": 6})
     assert louder.status_code == 200, louder.text

@@ -727,6 +727,7 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
         photo.clip_end = end
         photo.video_frame = index
         photo.video_status = "done"
+        photo.rendered_at = datetime.now(timezone.utc)
         refresh_hash(photo)
         job.message = "Video ready"
         session.commit()

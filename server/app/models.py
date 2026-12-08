@@ -69,7 +69,7 @@ class Photo(Base):
     stereo_eye: Mapped[str] = mapped_column(String(8), default="")
     depth_source: Mapped[str] = mapped_column(String(8), default="")
     depth_interpolate: Mapped[bool] = mapped_column(Boolean, default=True)
-    depth_stride: Mapped[int] = mapped_column(Integer, default=12)
+    depth_stride: Mapped[int] = mapped_column(Integer, default=6)
     suggested_depth_scale: Mapped[float] = mapped_column(Float, default=75.0)
     output_format: Mapped[str | None] = mapped_column(String(8), nullable=True)
     image_width: Mapped[int] = mapped_column(Integer, default=0)
@@ -83,6 +83,8 @@ class Photo(Base):
     audio_gain_db: Mapped[float] = mapped_column(Float, default=-25.0)
     video_frame: Mapped[int] = mapped_column(Integer, default=0)
     video_status: Mapped[str] = mapped_column(String(16), default="")
+    saved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rendered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 

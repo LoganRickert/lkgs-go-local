@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.deps import get_settings, require_auth
-from app.models import Device, Job, Layer, Photo, PlaylistItem, stereo_values
+from app.models import Device, Job, Layer, Photo, PlaylistItem, stereo_values, utcnow
 from app.serialize import photo_out
 from app.services.fonts import known_font
 from app.services.hashing import sha256_bytes
@@ -456,8 +456,9 @@ def update_photo(
         destination = Path(photo.thumb_path) if photo.thumb_path else Path(photo.portrait_path).with_name("thumb.jpg")
         write_thumbnail(load_rgb(photo.portrait_path), photo, destination)
         photo.thumb_path = str(destination)
+    photo.saved_at = utcnow()
     # A new start or rotation needs a new first frame. Focus, depth, and the
-    # end time stay as saved. The render request queues the video again.
+    # end time stay as saved. The video file is built by the render request.
     if photo.media_type == "video" and (start_changed or rotation_changed):
         _stop_video_renders(session, photo)
         _reset_video(photo)

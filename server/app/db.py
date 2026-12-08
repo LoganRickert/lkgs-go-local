@@ -106,6 +106,18 @@ def _ensure_columns(engine) -> None:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN depth_interpolate BOOLEAN NOT NULL DEFAULT 1")
         if photo_rows and "depth_stride" not in photo_names:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN depth_stride INTEGER NOT NULL DEFAULT 12")
+        if photo_rows and "saved_at" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN saved_at DATETIME")
+            connection.exec_driver_sql("UPDATE photos SET saved_at = updated_at WHERE saved_at IS NULL")
+        if photo_rows and "rendered_at" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN rendered_at DATETIME")
+            connection.exec_driver_sql(
+                "UPDATE photos SET rendered_at = ("
+                "SELECT finished_at FROM jobs WHERE jobs.photo_id = photos.id "
+                "AND jobs.kind = 'video' AND jobs.status = 'done' "
+                "ORDER BY finished_at DESC LIMIT 1"
+                ") WHERE media_type = 'video' AND quilt_path IS NOT NULL AND quilt_path != ''"
+            )
 
 
 def session_scope(factory: sessionmaker[Session]) -> Iterator[Session]:
