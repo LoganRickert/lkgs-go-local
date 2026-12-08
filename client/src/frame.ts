@@ -67,6 +67,44 @@ export function framePlacement(
   };
 }
 
+export type SourceBox = { x: number; y: number; w: number; h: number };
+
+/** Left eye of a side by side bitmap. A square eye that is already stored alone returns null. */
+export function stereoEye(width: number, height: number, pack: string, eye: string): SourceBox | null {
+  if (pack === "lr") {
+    if (width < height * 1.5) return null;
+    const w = Math.floor(width / 2);
+    return { x: eye === "rl" ? width - w : 0, y: 0, w, h: height };
+  }
+  if (pack === "tb") {
+    if (height < width * 1.5) return null;
+    const h = Math.floor(height / 2);
+    return { x: 0, y: eye === "rl" ? height - h : 0, w: width, h };
+  }
+  return null;
+}
+
+export function frameSource(
+  imageWidth: number,
+  imageHeight: number,
+  fitMode: string,
+  panX: number,
+  panY: number,
+  zoom: number,
+  frameWidth = TILE_WIDTH,
+  frameHeight = TILE_HEIGHT,
+  pack = "",
+  eye = "",
+): FramePlacement {
+  const region = stereoEye(imageWidth, imageHeight, pack, eye);
+  const box = framePlacement(region?.w ?? imageWidth, region?.h ?? imageHeight, fitMode, panX, panY, zoom, frameWidth, frameHeight);
+  return {
+    ...box,
+    srcX: box.srcX + (region?.x ?? 0),
+    srcY: box.srcY + (region?.y ?? 0),
+  };
+}
+
 /** Hue 0 at focus 0 and hue 360 at focus 1. */
 export function focusRgb(focus: number): [number, number, number] {
   const hue = Math.min(Math.max(focus, 0), 1);

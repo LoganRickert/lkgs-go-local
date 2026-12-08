@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { SecondsInput } from "./SecondsInput";
 
 export type ClipChoice = {
   file: File;
@@ -43,7 +44,6 @@ export function ClipDialog({ files, fps, onDone }: Props) {
   useEffect(() => {
     if (!file) return;
     const next = URL.createObjectURL(file);
-    setUrl(next);
     const saved = drafts.current[index];
     if (saved) {
       setStart(saved.start);
@@ -56,8 +56,19 @@ export function ClipDialog({ files, fps, onDone }: Props) {
     }
     setDuration(0);
     setUnplayable(false);
-    return () => URL.revokeObjectURL(next);
+    setUrl("");
+    const timer = window.setTimeout(() => setUrl(next), 0);
+    return () => {
+      window.clearTimeout(timer);
+      URL.revokeObjectURL(next);
+    };
   }, [file]);
+
+  useEffect(() => {
+    if (duration <= 0) return;
+    setStart((current) => (current > duration ? duration : current));
+    setEnd((current) => (current > duration ? duration : current));
+  }, [duration]);
 
   function remember(include: boolean) {
     const clipEnd = end > start ? end : duration;
@@ -88,50 +99,6 @@ export function ClipDialog({ files, fps, onDone }: Props) {
     <dialog className="dialog wide" ref={dialog} onCancel={(event) => event.preventDefault()}>
       <h2>Clip {index + 1} of {files.length}</h2>
       <p className="muted">{file.name}</p>
-      {unplayable ? (
-        <p className="notice">This browser cannot play that file. Set the times and ffmpeg will clip it.</p>
-      ) : (
-        <div className="clip-stage">
-          <video
-            key={url}
-            src={url}
-            controls
-            style={{ transform: `rotate(${rotation}deg)` }}
-            onLoadedMetadata={(event) => {
-              const length = event.currentTarget.duration;
-              if (Number.isFinite(length)) {
-                setDuration(length);
-                setEnd((current) => (current > 0 ? current : length));
-              }
-            }}
-            onError={() => setUnplayable(true)}
-          />
-        </div>
-      )}
-      <div className="fields">
-        <label>
-          Start (seconds)
-          <input type="number" min={0} step={0.1} value={start} onChange={(event) => setStart(Number(event.target.value))} />
-        </label>
-        <label>
-          End (seconds)
-          <input type="number" min={0} step={0.1} value={end} onChange={(event) => setEnd(Number(event.target.value))} />
-        </label>
-        <div className="actions">
-          {TURNS.map((turn) => (
-            <button
-              key={turn.degrees}
-              type="button"
-              className={rotation === turn.degrees ? "" : "secondary"}
-              aria-pressed={rotation === turn.degrees}
-              onClick={() => setRotation(turn.degrees)}
-            >
-              {turn.label}
-            </button>
-          ))}
-        </div>
-        <p className="muted">{seconds.toFixed(1)} seconds{frames ? `, about ${frames} frames` : ""}</p>
-      </div>
       <div className="clip-actions">
         <button type="button" className="secondary" onClick={() => remember(false)}>Don't Upload</button>
         <div className="actions">
@@ -157,6 +124,54 @@ export function ClipDialog({ files, fps, onDone }: Props) {
           </button>
           <button type="button" onClick={() => remember(true)}>{last ? "Upload" : "Confirm"}</button>
         </div>
+      </div>
+      {unplayable ? (
+        <p className="notice">This browser cannot play that file. Set the times and ffmpeg will clip it.</p>
+      ) : url ? (
+        <div className="clip-stage">
+          <video
+            key={url}
+            src={url}
+            controls
+            playsInline
+            preload="metadata"
+            style={{ transform: `rotate(${rotation}deg)` }}
+            onLoadedMetadata={(event) => {
+              const length = event.currentTarget.duration;
+              if (Number.isFinite(length)) {
+                setDuration(length);
+                setEnd((current) => (current > 0 ? current : length));
+              }
+            }}
+            onError={() => setUnplayable(true)}
+          />
+        </div>
+      ) : (
+        <p className="muted">Reading the video.</p>
+      )}
+      <div className="fields">
+        <label>
+          Start (seconds)
+          <SecondsInput value={start} max={duration > 0 ? duration : undefined} onChange={setStart} />
+        </label>
+        <label>
+          End (seconds)
+          <SecondsInput value={end} max={duration > 0 ? duration : undefined} onChange={setEnd} />
+        </label>
+        <div className="actions">
+          {TURNS.map((turn) => (
+            <button
+              key={turn.degrees}
+              type="button"
+              className={rotation === turn.degrees ? "" : "secondary"}
+              aria-pressed={rotation === turn.degrees}
+              onClick={() => setRotation(turn.degrees)}
+            >
+              {turn.label}
+            </button>
+          ))}
+        </div>
+        <p className="muted">{seconds.toFixed(1)} seconds{frames ? `, about ${frames} frames` : ""}</p>
       </div>
     </dialog>
   );

@@ -33,6 +33,15 @@ def weave_panel(quilt: np.ndarray, columns: int = 11, rows: int = 6) -> np.ndarr
     source = np.ascontiguousarray(quilt)
     if source.ndim != 3 or source.shape[2] != 3:
         raise ValueError("quilt must be RGB")
+    from app.services.gpu import gpu_fallback, use_gpu
+
+    if use_gpu():
+        try:
+            from app.services.quilt_gpu import weave_panel_gpu
+
+            return weave_panel_gpu(source, columns, rows)
+        except Exception as exc:
+            gpu_fallback(exc)
     quilt_h, quilt_w = source.shape[:2]
     sign = 1.0
     tilt = (SCREEN_H / (SCREEN_W * _SLOPE)) * sign

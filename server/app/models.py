@@ -25,6 +25,7 @@ class Device(Base):
     last_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_offline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_playlist_id: Mapped[int | None] = mapped_column(ForeignKey("playlists.id"), nullable=True)
+    orientation: Mapped[str] = mapped_column(String(16), default="normal")
     solo_photo_id: Mapped[int | None] = mapped_column(ForeignKey("photos.id"), nullable=True)
     last_diagnostics_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     diagnostics_json: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -63,6 +64,12 @@ class Photo(Base):
     tint: Mapped[float] = mapped_column(Float, default=0.0)
     hue: Mapped[float] = mapped_column(Float, default=0.0)
     depth_scale: Mapped[float] = mapped_column(Float, default=75.0)
+    depth_edge: Mapped[str] = mapped_column(String(16), default="")
+    stereo_pack: Mapped[str] = mapped_column(String(8), default="")
+    stereo_eye: Mapped[str] = mapped_column(String(8), default="")
+    depth_source: Mapped[str] = mapped_column(String(8), default="")
+    depth_interpolate: Mapped[bool] = mapped_column(Boolean, default=True)
+    depth_stride: Mapped[int] = mapped_column(Integer, default=12)
     suggested_depth_scale: Mapped[float] = mapped_column(Float, default=75.0)
     output_format: Mapped[str | None] = mapped_column(String(8), nullable=True)
     image_width: Mapped[int] = mapped_column(Integer, default=0)
@@ -70,8 +77,10 @@ class Photo(Base):
     depth_status: Mapped[str] = mapped_column(String(16), default="queued")
     clip_start: Mapped[float] = mapped_column(Float, default=0.0)
     clip_end: Mapped[float] = mapped_column(Float, default=0.0)
+    source_duration: Mapped[float] = mapped_column(Float, default=0.0)
     video_rotation: Mapped[int] = mapped_column(Integer, default=0)
-    audio_gain_db: Mapped[float] = mapped_column(Float, default=-5.0)
+    view_roll: Mapped[float] = mapped_column(Float, default=0.0)
+    audio_gain_db: Mapped[float] = mapped_column(Float, default=-25.0)
     video_frame: Mapped[int] = mapped_column(Integer, default=0)
     video_status: Mapped[str] = mapped_column(String(16), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -82,6 +91,18 @@ class Photo(Base):
         cascade="all, delete-orphan",
         order_by="Layer.sort_order",
     )
+
+
+def stereo_values(pack: str | None, eye: str | None) -> tuple[str, str]:
+    """Left Right or Top Down, and which eye comes first. Both empty means a normal photo."""
+
+    layout = pack or ""
+    order = eye or ""
+    if layout == "" and order == "":
+        return "", ""
+    if layout not in {"lr", "tb"} or order not in {"lr", "rl"}:
+        raise ValueError("Stereo layout must be Left Right or Top Down, and the first eye must be Left or Right")
+    return layout, order
 
 
 class Layer(Base):
@@ -171,6 +192,8 @@ class Job(Base):
     error: Mapped[str] = mapped_column(Text, default="")
     force: Mapped[bool] = mapped_column(Boolean, default=False)
     skip_deck: Mapped[bool] = mapped_column(Boolean, default=False)
+    shuffle: Mapped[bool] = mapped_column(Boolean, default=False)
+    as_photo: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

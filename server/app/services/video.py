@@ -1,5 +1,6 @@
 """Trim, frame, and encode quilt video with the ffmpeg on PATH."""
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -31,6 +32,86 @@ def _executable(name: str) -> bool:
 def require_ffmpeg(settings: Settings) -> None:
     if not ffmpeg_ready(settings):
         raise VideoError("Video needs ffmpeg and ffprobe. Use the ffmpeg image, or install them on PATH.")
+
+
+_nvenc_bins: dict[str, bool] = {}
+
+
+def _ffmpeg_has_nvenc(settings: Settings) -> bool:
+    key = settings.ffmpeg
+    cached = _nvenc_bins.get(key)
+    if cached is not None:
+        return cached
+    completed = subprocess.run(
+        [settings.ffmpeg, "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    found = completed.returncode == 0 and "h264_nvenc" in completed.stdout
+    _nvenc_bins[key] = found
+    return found
+
+
+def use_gpu_video(settings: Settings) -> bool:
+    """True when this process should decode video on the GPU.
+
+    LKGS_GPU=0 forces the CPU. LKGS_GPU=1 uses CUDA when ffmpeg has NVENC.
+    Otherwise a CUDA build of torch turns it on. The file sent to the Go is
+    still encoded with x264.
+    """
+
+    flag = os.environ.get("LKGS_GPU", "").strip().lower()
+    if flag in {"0", "false", "no", "off"}:
+        return False
+    if flag in {"1", "true", "yes", "on"}:
+        return _ffmpeg_has_nvenc(settings)
+    try:
+        import torch
+    except ModuleNotFoundError:
+        return False
+    return bool(torch.cuda.is_available()) and _ffmpeg_has_nvenc(settings)
+
+
+def video_codec_args(settings: Settings, crf: int, width: int, height: int, fps: int = 24) -> list[str]:
+    """H.264 the Go can keep decoding.
+
+    NVENC leaves about 250 frames between keyframes and uses B-frames. A PC
+    plays that. When the Go loses a frame, the green blocks and the held
+    picture last until the next keyframe, while the audio keeps going.
+    x264 with no B-frames and a keyframe every second can start clean again
+    on the next second. Width and height are accepted so callers can keep
+    passing the frame size.
+    """
+
+    del settings, width, height
+    interval = max(int(fps), 1)
+    return [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        str(int(crf)),
+        "-profile:v",
+        "main",
+        "-bf",
+        "0",
+        "-refs",
+        "1",
+        "-g",
+        str(interval),
+        "-keyint_min",
+        str(interval),
+        "-sc_threshold",
+        "0",
+    ]
+
+
+def _decode_args(settings: Settings) -> list[str]:
+    if not use_gpu_video(settings):
+        return []
+    return ["-hwaccel", "cuda"]
 
 
 def probe_duration(settings: Settings, path: Path) -> float:
@@ -99,6 +180,40 @@ def frame_total(start: float, end: float, fps: int) -> int:
     return max(int(round((end - start) * int(fps))), 1)
 
 
+def default_depth_stride(fps: int) -> int:
+    """Half the frame rate, so a new video samples height about twice a second."""
+
+    rate = min(max(int(fps), 1), 60)
+    return min(240, max(1, (rate + 1) // 2))
+
+
+def depth_span(index: int, total: int, stride: int) -> tuple[int, int]:
+    """The two height-map frames that bracket this one. A stride of 1 uses the frame itself."""
+
+    total = max(int(total), 1)
+    index = min(max(int(index), 0), total - 1)
+    step = max(int(stride), 1)
+    if step <= 1:
+        return index, index
+    key = min(index - (index % step), total - 1)
+    return key, min(key + step, total - 1)
+
+
+def blend_depth(start: np.ndarray, end: np.ndarray, index: int, key: int, nxt: int) -> np.ndarray:
+    """Mix two height maps. The ends stay put, and the frames between slide from one to the other."""
+
+    if end.shape[:2] != start.shape[:2]:
+        import cv2
+
+        end = cv2.resize(end, (start.shape[1], start.shape[0]), interpolation=cv2.INTER_LINEAR)
+    if nxt <= key or index <= key:
+        return start.astype(np.float32, copy=False)
+    if index >= nxt:
+        return end.astype(np.float32, copy=False)
+    weight = (index - key) / (nxt - key)
+    return ((1.0 - weight) * start.astype(np.float32) + weight * end.astype(np.float32)).astype(np.float32)
+
+
 def extract_still(settings: Settings, source: Path, dest: Path, start: float, rotation: int) -> tuple[int, int]:
     """Write one rotated frame. The editor uses this as the photo."""
 
@@ -111,6 +226,7 @@ def extract_still(settings: Settings, source: Path, dest: Path, start: float, ro
             "-hide_banner",
             "-loglevel",
             "error",
+            *_decode_args(settings),
             "-ss",
             f"{max(start, 0):.3f}",
             "-i",
@@ -149,6 +265,7 @@ def open_decoder(
             "-hide_banner",
             "-loglevel",
             "error",
+            *_decode_args(settings),
             "-ss",
             f"{start:.3f}",
             "-to",
@@ -203,6 +320,31 @@ def read_frame(stream, size: int) -> bytes | None:
     return bytes(buffer)
 
 
+def read_indexed_frame(
+    settings: Settings,
+    source: Path,
+    start: float,
+    end: float,
+    rotation: int,
+    fps: int,
+    skip: int,
+    width: int,
+    height: int,
+) -> np.ndarray | None:
+    """One frame from the same filter the video render uses. The caller already has the stream."""
+
+    process = open_decoder(settings, source, start, end, rotation, fps, skip)
+    try:
+        if process.stdout is None:
+            return None
+        raw = read_frame(process.stdout, width * height * 3)
+    finally:
+        close_process(process, kill=True)
+    if raw is None:
+        return None
+    return as_rgb(raw, width, height)
+
+
 def open_encoder(settings: Settings, dest: Path, width: int, height: int, fps: int, crf: int) -> subprocess.Popen:
     dest.parent.mkdir(parents=True, exist_ok=True)
     return subprocess.Popen(
@@ -223,10 +365,7 @@ def open_encoder(settings: Settings, dest: Path, width: int, height: int, fps: i
             "-i",
             "pipe:0",
             "-an",
-            "-c:v",
-            "libx264",
-            "-crf",
-            str(int(crf)),
+            *video_codec_args(settings, crf, width, height, fps),
             "-pix_fmt",
             "yuv420p",
             "-movflags",
@@ -295,14 +434,16 @@ def attach_source_audio(
     start: float,
     end: float,
     dest: Path,
-    gain_db: float = -5.0,
+    gain_db: float = -25.0,
+    *,
+    discard_video: bool = True,
 ) -> None:
     """Keep the clip's soundtrack on the quilt. A silent source stays picture only."""
 
     require_ffmpeg(settings)
     stream = audio_stream(settings, source)
     if stream is None:
-        if video.resolve() != dest.resolve():
+        if discard_video and video.resolve() != dest.resolve():
             video.replace(dest)
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -346,8 +487,43 @@ def attach_source_audio(
     )
     if completed.returncode != 0 or not dest.is_file():
         raise VideoError(completed.stderr.strip() or "ffmpeg could not add the audio")
-    if video.resolve() != dest.resolve():
+    if discard_video and video.resolve() != dest.resolve():
         video.unlink(missing_ok=True)
+
+
+def apply_audio_gain(
+    settings: Settings,
+    video: Path,
+    source: Path,
+    start: float,
+    end: float,
+    gain_db: float,
+) -> None:
+    """Replace the soundtrack on a finished video. The picture is copied as it is."""
+
+    require_ffmpeg(settings)
+    if not video.is_file():
+        raise VideoError("Save the video before changing its audio")
+    if not source.is_file():
+        raise VideoError("The original video is missing")
+    if audio_stream(settings, source) is None:
+        raise VideoError("This video has no audio")
+    mixed = video.with_name("quilt.audio.mp4")
+    try:
+        attach_source_audio(
+            settings,
+            video,
+            source,
+            start,
+            end,
+            mixed,
+            gain_db,
+            discard_video=False,
+        )
+    except Exception:
+        mixed.unlink(missing_ok=True)
+        raise
+    mixed.replace(video)
 
 
 def concat_parts(settings: Settings, parts: list[Path], dest: Path) -> None:
@@ -390,13 +566,14 @@ def black_video(settings: Settings, preset: str, fps: int, crf: int) -> Path:
     from app.services.decks import preset_layout
 
     layout = preset_layout(preset)
-    dest = settings.data_dir / "black" / f"{preset}-{int(fps)}-{int(crf)}.mp4"
+    width = int(layout["canvas_width"])
+    height = int(layout["canvas_height"])
+    codec = "x264"
+    dest = settings.data_dir / "black" / f"{preset}-{int(fps)}-{int(crf)}-{codec}.mp4"
     if dest.is_file():
         return dest
     require_ffmpeg(settings)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    width = int(layout["canvas_width"])
-    height = int(layout["canvas_height"])
     completed = subprocess.run(
         [
             settings.ffmpeg,
@@ -409,10 +586,7 @@ def black_video(settings: Settings, preset: str, fps: int, crf: int) -> Path:
             "-i",
             f"color=c=black:s={width}x{height}:r={int(fps)}:d=1",
             "-an",
-            "-c:v",
-            "libx264",
-            "-crf",
-            str(int(crf)),
+            *video_codec_args(settings, crf, width, height, fps),
             "-pix_fmt",
             "yuv420p",
             "-movflags",

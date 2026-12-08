@@ -50,6 +50,9 @@ def render_arrays(
     """Grade, frame, and quilt one RGB frame and its depth map."""
 
     layout = preset_layout(preset)
+    color, depth = _crop_stereo(photo, color, depth)
+    if _vr180(color, photo):
+        return _render_vr180(photo, layers, layout, color, depth)
     color = grade_rgb(
         color,
         getattr(photo, "brightness", 0) or 0,
@@ -81,12 +84,21 @@ def render_arrays(
         tile_height,
         _side_margin(photo.focus, photo.depth_scale),
     )
+    framed, framed_depth = _roll_frame(framed, framed_depth, _photo_roll(photo), origin, tile_width)
     center = slice(origin, origin + tile_width)
     framed[:, center], framed_depth[:, center] = apply_layers(framed[:, center], framed_depth[:, center], layers)
     shaped = (framed_depth.astype(np.float32) - np.float32(photo.focus)) * np.float32(photo.depth_scale)
+    edge = photo.depth_edge if photo.depth_edge in {"black", "background"} else ""
+    jump = 0.18 * abs(float(photo.depth_scale))
     views = [
         view[:, center]
-        for view in render_forward(framed, shaped, int(layout["columns"]) * int(layout["rows"]))
+        for view in render_forward(
+            framed,
+            shaped,
+            int(layout["columns"]) * int(layout["rows"]),
+            edge,
+            jump,
+        )
     ]
     return pack_views(
         views,
@@ -217,17 +229,49 @@ def _paint_margin(
     wide_depth[dest_y:y_end, dest_x : dest_x + dest_w] = resize_to(depth[y0:y1, x0:x1], dest_w, paint_h)
 
 
-def render_forward(color: np.ndarray, disparity: np.ndarray, view_count: int) -> list[np.ndarray]:
+def render_forward(
+    color: np.ndarray,
+    disparity: np.ndarray,
+    view_count: int,
+    edge: str = "",
+    edge_jump: float = 0.0,
+) -> list[np.ndarray]:
     """Splat far to near so a closer pixel covers what is behind it."""
 
     if view_count < 1:
         raise ValueError("view_count must be positive")
+    from app.services.gpu import gpu_fallback, use_gpu
+
+    if use_gpu():
+        try:
+            from app.services.quilt_gpu import render_forward_gpu
+
+            return render_forward_gpu(color, disparity, view_count, edge, edge_jump)
+        except Exception as exc:
+            gpu_fallback(exc)
+    return _render_forward_cpu(color, disparity, view_count, edge, edge_jump)
+
+
+def _render_forward_cpu(
+    color: np.ndarray,
+    disparity: np.ndarray,
+    view_count: int,
+    edge: str = "",
+    edge_jump: float = 0.0,
+) -> list[np.ndarray]:
     order = np.argsort(disparity, axis=1)
     betas = np.linspace(-1.0, 1.0, view_count, dtype=np.float32)
-    return [_splat_view(color, disparity, order, float(beta)) for beta in betas]
+    return [_splat_view(color, disparity, order, float(beta), edge, edge_jump) for beta in betas]
 
 
-def _splat_view(color: np.ndarray, disparity: np.ndarray, order: np.ndarray, beta: float) -> np.ndarray:
+def _splat_view(
+    color: np.ndarray,
+    disparity: np.ndarray,
+    order: np.ndarray,
+    beta: float,
+    edge: str = "",
+    edge_jump: float = 0.0,
+) -> np.ndarray:
     height, width = disparity.shape
     canvas = np.zeros_like(color)
     depth_at = np.full((height, width), np.float32(1e9), np.float32)
@@ -242,13 +286,30 @@ def _splat_view(color: np.ndarray, disparity: np.ndarray, order: np.ndarray, bet
         canvas[y, dest] = color[y, src]
         depth_at[y, dest] = disparity[y, src]
         known[y, dest] = True
-    return _fill_holes(canvas, depth_at, known)
+    return _fill_holes(canvas, depth_at, known, edge, edge_jump)
 
 
-def _fill_holes(canvas: np.ndarray, depth_at: np.ndarray, known: np.ndarray) -> np.ndarray:
+def _fill_holes(
+    canvas: np.ndarray,
+    depth_at: np.ndarray,
+    known: np.ndarray,
+    edge: str = "",
+    edge_jump: float = 0.0,
+) -> np.ndarray:
     holes = ~known
     if not np.any(holes):
         return canvas
+    if edge not in {"black", "background"}:
+        return _fill_continuous(canvas, depth_at, known, holes)
+    return _fill_dropoffs(canvas, depth_at, known, holes, edge, edge_jump)
+
+
+def _fill_continuous(
+    canvas: np.ndarray,
+    depth_at: np.ndarray,
+    known: np.ndarray,
+    holes: np.ndarray,
+) -> np.ndarray:
     height, _width = holes.shape
     for y in range(height):
         if not holes[y].any():
@@ -265,6 +326,51 @@ def _fill_holes(canvas: np.ndarray, depth_at: np.ndarray, known: np.ndarray) -> 
         canvas[y, missing] = canvas[y, choose]
     softened = cv2.GaussianBlur(canvas, (5, 1), 0)
     canvas[holes] = softened[holes]
+    return canvas
+
+
+def _fill_dropoffs(
+    canvas: np.ndarray,
+    depth_at: np.ndarray,
+    known: np.ndarray,
+    holes: np.ndarray,
+    edge: str,
+    edge_jump: float,
+) -> np.ndarray:
+    """Leave a depth cliff black, or paint it with the farther side and no blur."""
+
+    height, _width = holes.shape
+    soften = np.zeros_like(known)
+    for y in range(height):
+        if not holes[y].any():
+            continue
+        present = np.flatnonzero(known[y])
+        if present.size == 0:
+            continue
+        missing = np.flatnonzero(holes[y])
+        splits = np.flatnonzero(np.diff(missing) > 1) + 1
+        for run in np.split(missing, splits):
+            left_i = int(np.searchsorted(present, int(run[0]), side="left") - 1)
+            right_i = int(np.searchsorted(present, int(run[-1]), side="right"))
+            left_x = int(present[left_i]) if left_i >= 0 else None
+            right_x = int(present[right_i]) if right_i < present.size else None
+            if left_x is None:
+                left_x = right_x
+            if right_x is None:
+                right_x = left_x
+            if left_x is None or right_x is None:
+                continue
+            jump = abs(float(depth_at[y, left_x] - depth_at[y, right_x]))
+            cliff = left_x != right_x and edge_jump > 0 and jump >= edge_jump
+            if cliff and edge == "black":
+                continue
+            choose = left_x if depth_at[y, left_x] <= depth_at[y, right_x] else right_x
+            canvas[y, run] = canvas[y, choose]
+            if not cliff:
+                soften[y, run] = True
+    if np.any(soften):
+        softened = cv2.GaussianBlur(canvas, (5, 1), 0)
+        canvas[soften] = softened[soften]
     return canvas
 
 
@@ -300,7 +406,118 @@ def pack_views(
     return canvas
 
 
+def _photo_roll(photo: Photo) -> float:
+    from app.services.projection import clamped_roll
+
+    return clamped_roll(getattr(photo, "view_roll", 0) or 0)
+
+
+def _roll_frame(
+    color: np.ndarray,
+    depth: np.ndarray,
+    degrees: float,
+    origin: int,
+    tile_width: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Turn a framed picture clockwise by degrees. Zero leaves it alone."""
+
+    if abs(degrees) < 0.05:
+        return color, depth
+    center = (origin + tile_width / 2.0, color.shape[0] / 2.0)
+    matrix = cv2.getRotationMatrix2D(center, -degrees, 1.0)
+    size = (color.shape[1], color.shape[0])
+    rolled = cv2.warpAffine(color, matrix, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+    rolled_depth = cv2.warpAffine(depth, matrix, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+    return rolled, rolled_depth
+
+
+def _vr180(color: np.ndarray, photo: Photo) -> bool:
+    from app.services.projection import vr180_square
+
+    pack = getattr(photo, "stereo_pack", "") or ""
+    if pack not in {"lr", "tb"}:
+        return False
+    return vr180_square(int(color.shape[0]), int(color.shape[1]))
+
+
+def _render_vr180(photo: Photo, layers: list[Layer], layout: dict, color: np.ndarray, depth: np.ndarray) -> np.ndarray:
+    """Quilt a perspective view. The equirectangular eye is not shown flat."""
+
+    from app.services.projection import paint_perspective
+
+    color = grade_rgb(
+        color,
+        getattr(photo, "brightness", 0) or 0,
+        getattr(photo, "contrast", 0) or 0,
+        getattr(photo, "saturation", 0) or 0,
+        getattr(photo, "warmth", 0) or 0,
+        getattr(photo, "tint", 0) or 0,
+        getattr(photo, "hue", 0) or 0,
+    )
+    if depth.shape[:2] != color.shape[:2]:
+        depth = resize_to(depth, color.shape[1], color.shape[0])
+    tile_width = int(layout["tile_width"])
+    tile_height = int(layout["tile_height"])
+    margin = _side_margin(photo.focus, photo.depth_scale)
+    roll = _photo_roll(photo)
+    framed, origin = paint_perspective(
+        color, photo.fit_mode, photo.pan_x, photo.pan_y, photo.zoom, tile_width, tile_height, margin, roll
+    )
+    framed_depth, _origin = paint_perspective(
+        depth, photo.fit_mode, photo.pan_x, photo.pan_y, photo.zoom, tile_width, tile_height, margin, roll
+    )
+    center = slice(origin, origin + tile_width)
+    framed[:, center], framed_depth[:, center] = apply_layers(framed[:, center], framed_depth[:, center], layers)
+    shaped = (framed_depth.astype(np.float32) - np.float32(photo.focus)) * np.float32(photo.depth_scale)
+    edge = photo.depth_edge if photo.depth_edge in {"black", "background"} else ""
+    jump = 0.18 * abs(float(photo.depth_scale))
+    views = [
+        view[:, center]
+        for view in render_forward(
+            framed,
+            shaped,
+            int(layout["columns"]) * int(layout["rows"]),
+            edge,
+            jump,
+        )
+    ]
+    return pack_views(
+        views,
+        columns=int(layout["columns"]),
+        rows=int(layout["rows"]),
+        tile_width=tile_width,
+        tile_height=tile_height,
+        canvas_width=int(layout["canvas_width"]),
+        canvas_height=int(layout["canvas_height"]),
+    )
+
+
+def _crop_stereo(photo: Photo, color: np.ndarray, depth: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    from app.services.stereo import crop_eye, eye_box
+
+    pack = getattr(photo, "stereo_pack", "") or ""
+    eye = getattr(photo, "stereo_eye", "") or ""
+    if not pack:
+        return color, depth
+    color = crop_eye(color, pack, eye)
+    if eye_box(int(depth.shape[1]), int(depth.shape[0]), pack, eye) is not None:
+        depth = crop_eye(depth, pack, eye)
+    return color, depth
+
+
 def write_thumbnail(source_rgb: np.ndarray, photo: Photo, destination: Path) -> None:
+    from app.services.stereo import crop_eye
+
+    source_rgb = crop_eye(source_rgb, getattr(photo, "stereo_pack", "") or "", getattr(photo, "stereo_eye", "") or "")
+    if _vr180(source_rgb, photo):
+        from app.services.projection import paint_perspective
+
+        framed, _origin = paint_perspective(
+            source_rgb, photo.fit_mode, photo.pan_x, photo.pan_y, photo.zoom, 180, 330, 0, _photo_roll(photo)
+        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(framed, mode="RGB").save(destination, format="JPEG", quality=80)
+        return
     placement = frame_placement(
         source_rgb.shape[1],
         source_rgb.shape[0],
@@ -312,5 +529,7 @@ def write_thumbnail(source_rgb: np.ndarray, photo: Photo, destination: Path) -> 
         330,
     )
     framed = paint_frame(source_rgb, placement, 180, 330)
+    blank = np.zeros(framed.shape[:2], np.float32)
+    framed, _blank = _roll_frame(framed, blank, _photo_roll(photo), 0, 180)
     destination.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(framed, mode="RGB").save(destination, format="JPEG", quality=80)

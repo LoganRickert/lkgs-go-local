@@ -38,11 +38,34 @@ def settings_payload(photo: Photo, layers: list[Layer]) -> dict[str, Any]:
         "tint": round(float(getattr(photo, "tint", 0) or 0), 4),
         "hue": round(float(getattr(photo, "hue", 0) or 0), 4),
         "depth_scale": round(float(photo.depth_scale), 4),
+        "depth_edge": getattr(photo, "depth_edge", None) or "",
         "output_format": photo.output_format,
         "clip_start": round(float(getattr(photo, "clip_start", 0) or 0), 3),
         "clip_end": round(float(getattr(photo, "clip_end", 0) or 0), 3),
         "video_rotation": int(getattr(photo, "video_rotation", 0) or 0),
-        "audio_gain_db": round(float(-5 if getattr(photo, "audio_gain_db", None) is None else photo.audio_gain_db), 1),
+        **(
+            {"view_roll": round(float(getattr(photo, "view_roll", 0) or 0), 2)}
+            if abs(float(getattr(photo, "view_roll", 0) or 0)) > 0.001
+            else {}
+        ),
+        "audio_gain_db": round(float(-25 if getattr(photo, "audio_gain_db", None) is None else photo.audio_gain_db), 1),
+        **(
+            {
+                "depth_interpolate": bool(getattr(photo, "depth_interpolate", True)),
+                "depth_stride": int(getattr(photo, "depth_stride", 12) or 12),
+            }
+            if photo.media_type == "video"
+            else {}
+        ),
+        **(
+            {
+                "stereo_pack": photo.stereo_pack,
+                "stereo_eye": photo.stereo_eye or "",
+                "depth_source": getattr(photo, "depth_source", None) or "",
+            }
+            if getattr(photo, "stereo_pack", None)
+            else {}
+        ),
         "layers": [
             {
                 "kind": layer.kind,

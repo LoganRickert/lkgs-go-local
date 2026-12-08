@@ -7,7 +7,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import delete, func, or_, select, update
@@ -15,13 +15,12 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.deps import get_settings, require_auth
-from app.models import Device, Job, Layer, Photo, PlaylistItem
+from app.models import Device, Job, Layer, Photo, PlaylistItem, stereo_values
 from app.serialize import photo_out
 from app.services.fonts import known_font
 from app.services.hashing import sha256_bytes
 from app.services.jobs import enqueue
 from app.services.library_store import (
-    bake_source_orientation,
     clear_derived,
     normalize_image,
     orient_upload,
@@ -76,11 +75,18 @@ class PhotoIn(BaseModel):
     tint: float | None = None
     hue: float | None = None
     depth_scale: float | None = None
+    depth_edge: str | None = None
+    depth_source: str | None = None
+    depth_interpolate: bool | None = None
+    depth_stride: int | None = None
     output_format: str | None = None
     clip_start: float | None = None
     clip_end: float | None = None
     video_rotation: int | None = None
+    view_roll: float | None = None
     audio_gain_db: float | None = None
+    stereo_pack: str | None = None
+    stereo_eye: str | None = None
     layers: list[LayerIn] | None = None
     playlist_ids: list[int] | None = None
 
@@ -88,6 +94,7 @@ class PhotoIn(BaseModel):
 class SyncBody(BaseModel):
     device_id: int
     sync_display: bool = False
+    as_photo: bool = False
 
 
 class RotateIn(BaseModel):
@@ -102,10 +109,15 @@ def list_photos(
     tag: str = "",
     q: str = "",
     unique: str = "",
+    kind: str = "",
     limit: int = 0,
     offset: int = 0,
 ) -> list[dict]:
     stmt = select(Photo)
+    if kind == "video":
+        stmt = stmt.where(Photo.media_type == "video")
+    elif kind == "photo":
+        stmt = stmt.where(Photo.media_type != "video")
     if tag:
         stmt = stmt.where(Photo.tags.ilike(f"%{tag.strip()}%"))
     if q:
@@ -126,19 +138,23 @@ def list_photos(
     if limit > 0:
         stmt = stmt.offset(max(offset, 0)).limit(limit)
     photos = list(session.scalars(stmt).all())
-    for photo in photos:
-        _settle_orientation(session, photo)
     return [photo_out(session, photo) for photo in photos]
 
 
 @router.post("")
 async def upload_photos(
     files: list[UploadFile] = File(...),
+    stereo_pack: str = Form(""),
+    stereo_eye: str = Form(""),
     session: Session = Depends(require_auth),
     settings: Settings = Depends(get_settings),
 ) -> list[dict]:
     from app.services.settings_store import get_value
 
+    try:
+        layout, order = stereo_values(stereo_pack, stereo_eye)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     limit = int(get_value(session, "upload_max_bytes"))
     created = []
     for upload in files:
@@ -154,6 +170,8 @@ async def upload_photos(
             source_sha256=digest,
             media_type="photo",
             depth_status="queued",
+            stereo_pack=layout,
+            stereo_eye=order,
         )
         session.add(photo)
         session.flush()
@@ -227,9 +245,9 @@ async def upload_quilt(
 
 
 @router.get("/{photo_id}")
-def get_photo(photo_id: int, session: Session = Depends(require_auth)) -> dict:
+def get_photo(photo_id: int, session: Session = Depends(require_auth), settings: Settings = Depends(get_settings)) -> dict:
     photo = _photo(session, photo_id)
-    _settle_orientation(session, photo)
+    _remember_duration(settings, photo)
     return photo_out(session, photo)
 
 
@@ -278,8 +296,14 @@ def update_photo(
     photo_id: int,
     body: PhotoIn,
     session: Session = Depends(require_auth),
+    settings: Settings = Depends(get_settings),
 ) -> dict:
     photo = _photo(session, photo_id)
+    if body.model_fields_set == {"playlist_ids"} and body.playlist_ids is not None:
+        _assign_playlists(session, photo, body.playlist_ids)
+        return photo_out(session, photo)
+    limit = _remember_duration(settings, photo)
+    aim_before = _frame_aim(photo)
     if body.title is not None:
         photo.title = body.title.strip()
     if body.description is not None:
@@ -314,6 +338,37 @@ def update_photo(
         photo.hue = min(max(float(body.hue), -180.0), 180.0)
     if body.depth_scale is not None:
         photo.depth_scale = max(float(body.depth_scale), 0.0)
+    if body.depth_edge is not None:
+        if body.depth_edge not in {"", "black", "background"}:
+            raise HTTPException(status_code=400, detail="Depth edge must be continuous, black, or background")
+        photo.depth_edge = body.depth_edge
+    stereo_changed = False
+    if body.stereo_pack is not None or body.stereo_eye is not None:
+        try:
+            layout, order = stereo_values(
+                photo.stereo_pack if body.stereo_pack is None else body.stereo_pack,
+                photo.stereo_eye if body.stereo_eye is None else body.stereo_eye,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        stereo_changed = layout != (photo.stereo_pack or "") or order != (photo.stereo_eye or "")
+        photo.stereo_pack = layout
+        photo.stereo_eye = order
+        if layout not in {"lr", "tb"} and (photo.depth_source or "") in {"raft", "defom"}:
+            photo.depth_source = ""
+    depth_source_changed = False
+    if body.depth_source is not None:
+        source = body.depth_source
+        if source not in {"", "raft", "defom"}:
+            raise HTTPException(status_code=400, detail="Depth method must be Depth Anything, RAFT, or DEFOM")
+        if source in {"raft", "defom"} and (photo.stereo_pack or "") not in {"lr", "tb"}:
+            raise HTTPException(status_code=400, detail=f"{'DEFOM' if source == 'defom' else 'RAFT'} needs a side by side photo")
+        depth_source_changed = source != (photo.depth_source or "")
+        photo.depth_source = source
+    if body.depth_interpolate is not None:
+        photo.depth_interpolate = bool(body.depth_interpolate)
+    if body.depth_stride is not None:
+        photo.depth_stride = min(max(int(body.depth_stride), 1), 240)
     if body.output_format is not None:
         if body.output_format not in {"", "jpg", "png"}:
             raise HTTPException(status_code=400, detail="Format must be jpg or png")
@@ -323,10 +378,14 @@ def update_photo(
     rotation_changed = False
     if body.clip_start is not None:
         start = max(float(body.clip_start), 0.0)
+        if limit > 0:
+            start = min(start, limit)
         start_changed = abs(start - float(photo.clip_start or 0)) > 0.001
         photo.clip_start = start
     if body.clip_end is not None:
         end = max(float(body.clip_end), 0.0)
+        if limit > 0:
+            end = min(end, limit)
         end_changed = abs(end - float(photo.clip_end or 0)) > 0.001
         photo.clip_end = end
     if body.video_rotation is not None:
@@ -335,6 +394,10 @@ def update_photo(
             raise HTTPException(status_code=400, detail="Rotation must be 0, 90, 180, or 270")
         rotation_changed = rotation != int(photo.video_rotation or 0)
         photo.video_rotation = rotation
+    if body.view_roll is not None:
+        from app.services.projection import clamped_roll
+
+        photo.view_roll = clamped_roll(body.view_roll)
     if body.audio_gain_db is not None:
         photo.audio_gain_db = min(max(float(body.audio_gain_db), -60.0), 10.0)
     if body.layers is not None:
@@ -370,6 +433,23 @@ def update_photo(
     if body.playlist_ids is not None:
         _assign_playlists(session, photo, body.playlist_ids)
     refresh_hash(photo)
+    from app.services.stereo import eye_box
+
+    pair_still_wide = photo.depth_status == "done" and eye_box(
+        int(photo.image_width or 0),
+        int(photo.image_height or 0),
+        photo.stereo_pack or "",
+        photo.stereo_eye or "",
+    ) is not None
+    if stereo_changed and photo.media_type == "video":
+        _stop_video_renders(session, photo)
+        _reset_video(photo)
+    if stereo_changed and photo.media_type != "quilt":
+        clear_derived(photo)
+    if photo.media_type != "quilt" and (
+        depth_source_changed or stereo_changed or pair_still_wide or _raft_aim_changed(photo, aim_before)
+    ):
+        _queue_depth(session, photo)
     if photo.media_type != "quilt" and photo.portrait_path and Path(photo.portrait_path).is_file():
         from app.services.quilt import load_rgb, write_thumbnail
 
@@ -388,6 +468,54 @@ def update_photo(
     return photo_out(session, photo)
 
 
+class AudioIn(BaseModel):
+    audio_gain_db: float
+
+
+@router.post("/{photo_id}/audio")
+def apply_photo_audio(
+    photo_id: int,
+    body: AudioIn,
+    session: Session = Depends(require_auth),
+    settings: Settings = Depends(get_settings),
+):
+    """Write the volume onto the saved video without rendering the picture again."""
+
+    from app.services.video import VideoError, apply_audio_gain
+
+    photo = _photo(session, photo_id)
+    if photo.media_type != "video":
+        raise HTTPException(status_code=400, detail="Audio applies to a video")
+    rendering = session.scalar(
+        select(Job.id).where(
+            Job.photo_id == photo.id,
+            Job.kind == "video",
+            Job.status.in_(("queued", "running")),
+        )
+    )
+    if rendering is not None:
+        raise HTTPException(status_code=409, detail="Wait until the video finishes rendering")
+    quilt = Path(photo.quilt_path or "")
+    source = Path(photo.source_path or "")
+    if not quilt.is_file():
+        raise HTTPException(status_code=409, detail="Save the video before changing its audio")
+    photo.audio_gain_db = min(max(float(body.audio_gain_db), -60.0), 10.0)
+    try:
+        apply_audio_gain(
+            settings,
+            quilt,
+            source,
+            float(photo.clip_start or 0),
+            float(photo.clip_end or 0),
+            photo.audio_gain_db,
+        )
+    except VideoError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    refresh_hash(photo)
+    return photo_out(session, photo)
+
+
 @router.post("/{photo_id}/render")
 def render_photo(photo_id: int, session: Session = Depends(require_auth)) -> dict:
     photo = _photo(session, photo_id)
@@ -400,6 +528,13 @@ def render_photo(photo_id: int, session: Session = Depends(require_auth)) -> dic
         job = enqueue(session, "video", photo_id=photo.id, message="Queued")
         return {"job_id": job.id}
     if photo.media_type != "quilt" and photo.depth_status != "done":
+        from app.models import Job
+
+        active = session.scalar(
+            select(Job.id).where(Job.photo_id == photo.id, Job.kind == "depth", Job.status.in_(("queued", "running")))
+        )
+        if active is not None:
+            return {"job_id": int(active)}
         raise HTTPException(status_code=409, detail="Depth is still running")
     job = enqueue(session, "quilt", photo_id=photo.id, message="Queued")
     return {"job_id": job.id}
@@ -443,7 +578,13 @@ def push_photo(photo_id: int, session: Session = Depends(require_auth)) -> dict:
 @router.post("/{photo_id}/display")
 def display_photo(photo_id: int, body: SyncBody, session: Session = Depends(require_auth)) -> dict:
     photo = _photo(session, photo_id)
-    if not photo.quilt_path:
+    frame = body.as_photo and photo.media_type == "video"
+    if frame:
+        portrait = Path(photo.portrait_path or "")
+        depth = Path(photo.depth_path or "")
+        if photo.depth_status != "done" or not portrait.is_file() or not depth.is_file():
+            raise HTTPException(status_code=409, detail="Wait for the frame before sending it")
+    elif not photo.quilt_path:
         raise HTTPException(status_code=409, detail="Save the photo before sending it")
     job = enqueue(
         session,
@@ -452,6 +593,7 @@ def display_photo(photo_id: int, body: SyncBody, session: Session = Depends(requ
         device_id=body.device_id,
         force=body.sync_display,
         skip_deck=not body.sync_display,
+        as_photo=frame,
         message="Queued",
     )
     return {"job_id": job.id}
@@ -494,6 +636,46 @@ def portrait(photo_id: int, session: Session = Depends(require_auth)):
 def depth(photo_id: int, session: Session = Depends(require_auth)):
     photo = _photo(session, photo_id)
     return _file(photo.depth_path)
+
+
+@router.get("/{photo_id}/height")
+def download_height(photo_id: int, session: Session = Depends(require_auth)):
+    """The height map framed like the editor canvas. A video uses the first frame."""
+
+    import numpy as np
+    from PIL import Image
+
+    from app.services.decks import preset_layout
+    from app.services.framing import canvas_depth
+    from app.services.stereo import crop_eye
+
+    photo = _photo(session, photo_id)
+    if photo.media_type != "video" and photo.stereo_pack not in {"lr", "tb"}:
+        raise HTTPException(status_code=400, detail="A height map download is for a side by side photo")
+    path = Path(photo.depth_path or "")
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Height map is not ready")
+    image = Image.open(path).convert("L")
+    cropped = crop_eye(np.asarray(image), photo.stereo_pack or "", photo.stereo_eye or "")
+    layout = preset_layout("4k")
+    framed = canvas_depth(
+        cropped,
+        photo.fit_mode or "cover",
+        float(photo.pan_x or 0),
+        float(photo.pan_y or 0),
+        float(photo.zoom or 1),
+        float(photo.view_roll or 0),
+        int(layout["tile_width"]),
+        int(layout["tile_height"]),
+    )
+    buffer = io.BytesIO()
+    Image.fromarray(framed, mode="L").save(buffer, format="PNG")
+    name = (photo.title or f"photo-{photo.id}").replace(" ", "-").replace('"', "").replace("/", "-")
+    return Response(
+        buffer.getvalue(),
+        media_type="image/png",
+        headers={"Content-Disposition": f'attachment; filename="{name}-height.png"'},
+    )
 
 
 @router.get("/{photo_id}/thumb")
@@ -559,15 +741,50 @@ def _assign_playlists(session: Session, photo: Photo, playlist_ids: list[int]) -
             continue
         positions = [item.position for item in playlist.items]
         session.add(PlaylistItem(playlist_id=playlist_id, photo_id=photo.id, position=(max(positions) + 1 if positions else 0)))
+    session.flush()
 
 
-def _settle_orientation(session: Session, photo: Photo) -> None:
-    if not bake_source_orientation(photo):
-        return
-    refresh_display(photo)
-    clear_derived(photo)
-    refresh_hash(photo)
-    _queue_depth(session, photo)
+def _remember_duration(settings: Settings, photo: Photo) -> float:
+    """The source length. A video missing it is measured once and kept."""
+
+    stored = float(photo.source_duration or 0)
+    if stored > 0 or photo.media_type != "video":
+        return stored
+    path = Path(photo.source_path or "")
+    if not path.is_file():
+        return 0.0
+    from app.services.video import VideoError, probe_duration
+
+    try:
+        found = probe_duration(settings, path)
+    except VideoError:
+        return 0.0
+    photo.source_duration = found
+    return found
+
+
+def _frame_aim(photo: Photo) -> tuple:
+    from app.services.projection import clamped_roll
+
+    return (
+        photo.fit_mode,
+        round(float(photo.pan_x), 4),
+        round(float(photo.pan_y), 4),
+        round(float(photo.zoom), 4),
+        round(clamped_roll(getattr(photo, "view_roll", 0) or 0), 2),
+    )
+
+
+def _raft_aim_changed(photo: Photo, before: tuple) -> bool:
+    """A VR180 RAFT or DEFOM map only covers the frame, so a new aim needs a new match."""
+
+    from app.services.projection import vr180_square
+
+    if _frame_aim(photo) == before:
+        return False
+    if (photo.depth_source or "") not in {"raft", "defom"} or photo.stereo_pack not in {"lr", "tb"}:
+        return False
+    return vr180_square(int(photo.image_height or 0), int(photo.image_width or 0))
 
 
 def _queue_depth(session: Session, photo: Photo) -> None:

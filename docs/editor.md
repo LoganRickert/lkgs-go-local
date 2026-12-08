@@ -40,13 +40,15 @@ A video uses the same focus, depth, color, and layers as a photo. Those controls
 
 The first frame is ready before the clip is rendered, so you can frame it. Save renders the whole clip. Changing the start or the rotation builds a new first frame. Focus, depth, and the end time stay as you saved them, and Save queues the clip again.
 
+Frame Skip is how many frames pass between height maps. A new video uses half the frame rate, so 12 fps starts at 6 and 24 fps starts at 12. A video that already has a skip keeps it.
+
 Only one video renders at a time. Another video waits until it finishes. A photo can be prepared between frames, and the video then continues. Sending to a device uses a separate queue, so a display or a sync does not wait for the render and does not pause it. The line under Output shows the frame and the time left, or that the video is waiting and its place in the render line. Refresh keeps that line. It does not add a second banner above Framing. Cancel Render stops a running or waiting render.
 
 Download Video is off while that video is rendering. When a new render is only waiting, Download Video saves the last finished file. The file is an mp4. A photo with a custom sidecar still downloads as a zip. How the frames are packed for the Go is in [quilts.md](quilts.md).
 
 ## Details
 
-Title, description, and tags are library fields. A video also has Volume at the bottom of this section. It shifts the soundtrack from -60 dB to 10 dB, and a new video starts at -5 dB. Unique Name on Device makes Sync Photo or Sync Video use its own filename, so a later sync overwrites that file instead of a shared `slot_` name. Display Photo, Display Video, and playlists still use the `display_` names in [getm.md](getm.md). Playlist checkboxes add or remove the photo. They do not publish by themselves.
+Title, description, and tags are library fields. A video also has Volume at the bottom of this section. It shifts the soundtrack from -60 dB to 10 dB, and a new video starts at -25 dB. Apply Audio to Existing File writes that volume onto the saved video and leaves the picture alone. Save still renders the whole clip. Configure VR is under that slider for a video, and in this section for a photo. It marks the item Side by Side, Left Right or Top Down, and which eye comes first. Depth runs again. Add to Playlists is below Configure VR. It opens the list of playlists. Save in that dialog updates membership only, and leaves framing, depth, volume, and the rest of the editor as they are. Sync Photo, Sync Video, and playlists use the `display_` names in [getm.md](getm.md).
 
 ## Output
 
@@ -56,11 +58,9 @@ Pick a device, then:
 
 | Control | What it sends |
 | --- | --- |
-| Display Photo | One image named `display_qs11x6a0.56`, and the deck that plays it. No sidecar. |
-| Sync Display | The same image, and it sends the deck and `currentlyPlaying.json` again. |
-| Sync Photo | That photo's own filename, plus its sidecar when one exists. No deck. |
-| Display Video | One mp4 named `display_video_qs11x6a0.56.mp4`, and the deck that plays it. |
-| Sync Video | That video's own filename. No deck. |
+| Sync Photo | One image named `display_qs11x6a0.56`, and the deck that plays it. No sidecar. On a video this is the current frame, so focus can be checked without playing the clip. |
+| Sync Video | One mp4 named `display_video_qs11x6a0.56.mp4`, and the deck that plays it. |
+| Sync Display | The same file, and it sends the deck and `currentlyPlaying.json` again. |
 
 Save the photo or video before sending it. The quilt has to exist. Saving an item that is already on the display, or already in the playlist that is playing, uploads only the new file.
 

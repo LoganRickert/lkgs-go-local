@@ -128,6 +128,93 @@ def test_fit_keeps_the_photo_aspect():
     assert abs((wide.dest_w * 372) / (wide.dest_h * 682) - 2) < 0.02
 
 
+def test_a_vr180_eye_is_shown_as_a_flat_view():
+    from app.services.projection import reproject, vr180_square
+
+    assert vr180_square(180, 180)
+    assert not vr180_square(180, 320)
+    image = np.zeros((180, 180, 3), np.uint8)
+    image[90, 90] = (255, 0, 0)
+    image[0, 90] = (0, 0, 255)
+    image[90, 120:150] = (0, 255, 0)
+    flat = reproject(image, 0.0, 0.0, np.deg2rad(90), 100, 100)
+    assert flat[50, 50, 0] > 200
+    assert flat[0, 50, 2] < 20
+    assert flat[50, -1, 1] > 200
+    assert flat[50, 0, 1] < 20
+
+
+def test_a_positive_roll_turns_the_horizon_clockwise():
+    from app.services.projection import clamped_roll, reproject
+
+    assert clamped_roll(90) == 45
+    assert clamped_roll(-90) == -45
+    image = np.zeros((180, 180, 3), np.uint8)
+    image[90, :] = (255, 255, 255)
+    level = reproject(image, 0.0, 0.0, np.deg2rad(90), 80, 80, 0)
+    rolled = reproject(image, 0.0, 0.0, np.deg2rad(90), 80, 80, 20)
+    assert abs(int(np.argmax(level[:, 15, 0])) - int(np.argmax(level[:, 64, 0]))) <= 1
+    assert int(np.argmax(rolled[:, 64, 0])) > int(np.argmax(rolled[:, 15, 0]))
+
+
+def test_a_flat_view_is_stored_on_the_equirect_and_the_pole_stays_far():
+    from app.services.projection import reproject
+    from app.services.stereo import _place_view_depth
+
+    view = np.linspace(0, 1, 40, dtype=np.float32)
+    view = np.broadcast_to(view, (50, 40)).copy()
+    placed = _place_view_depth(view, (180, 180), 0.0, 0.0, np.deg2rad(90), 0.0)
+    assert placed[0, 90] < 0.05
+    flat = reproject(placed, 0.0, 0.0, np.deg2rad(90), 40, 50, 0.0)
+    assert flat[25, 4] < flat[25, 35]
+
+
+def test_a_square_vr180_eye_is_separate_from_a_fisheye():
+    from app.services.stereo import vr180_eye
+
+    square = np.full((80, 80, 3), 40, np.uint8)
+    assert vr180_eye(square)
+    wide = np.full((40, 90, 3), 40, np.uint8)
+    assert not vr180_eye(wide)
+    fisheye = np.zeros((80, 80, 3), np.uint8)
+    fisheye[18:62, 18:62] = 40
+    assert not vr180_eye(fisheye)
+
+
+def test_a_fisheye_matte_stays_out_of_the_height_map():
+    from app.services.stereo import _normalize_picture, picture_mask
+
+    image = np.zeros((160, 160, 3), np.uint8)
+    image[40:120, 40:120] = (40, 80, 120)
+    mask = picture_mask(image)
+    assert not mask[0, 0]
+    assert mask[80, 80]
+    plain = np.full((40, 40, 3), 30, np.uint8)
+    assert picture_mask(plain).all()
+    disparity = np.zeros((160, 160), np.float32)
+    disparity[40:120, 40:120] = np.linspace(0, 10, 80, dtype=np.float32)[None, :]
+    disparity[0, :] = 500
+    scaled = _normalize_picture(disparity, mask)
+    assert scaled[0, 0] == 0
+    assert scaled[80, 90] > 0.5
+    assert scaled[80, 55] < 0.3
+
+
+def test_a_side_by_side_pair_frames_one_square_eye():
+    from app.services.stereo import crop_eye, eye_box
+
+    image = np.zeros((480, 960, 3), np.uint8)
+    image[:, 480:] = 255
+    left = crop_eye(image, "lr", "lr")
+    right = crop_eye(image, "lr", "rl")
+    assert left.shape == (480, 480, 3)
+    assert int(left.max()) == 0
+    assert int(right.min()) == 255
+    assert eye_box(480, 480, "lr", "lr") is None
+    placed = frame_placement(left.shape[1], left.shape[0], "width", 0, 0, 1, 372, 682)
+    assert abs(placed.dest_w * 372 - placed.dest_h * 682) < 2
+
+
 def test_side_view_uses_pixels_outside_the_frame():
     from app.services.quilt import _oversample_sides, _side_margin, render_forward
 
@@ -146,6 +233,23 @@ def test_side_view_uses_pixels_outside_the_frame():
     shaped = wide_depth * 8.0
     left = render_forward(wide, shaped, 3)[0][:, origin : origin + 20]
     assert int(left[0, 0, 0]) == 255
+
+
+def test_a_depth_drop_can_stay_black_or_take_the_background():
+    from app.services.quilt import render_forward
+
+    color = np.zeros((4, 20, 3), np.uint8)
+    color[:, :10] = (180, 20, 20)
+    color[:, 10:] = (20, 160, 40)
+    disparity = np.zeros((4, 20), np.float32)
+    disparity[:, :10] = 6
+    continuous = render_forward(color, disparity, 3)[-1]
+    black = render_forward(color, disparity, 3, "black", 5)[-1]
+    background = render_forward(color, disparity, 3, "background", 5)[-1]
+    assert int(continuous[0, 6].sum()) != 0
+    assert int(black[0, 6].sum()) == 0
+    assert tuple(int(channel) for channel in background[0, 6]) == (20, 160, 40)
+    assert tuple(int(channel) for channel in background[0, 2]) == (180, 20, 20)
 
 
 def test_depth_scale_is_not_capped_at_one():

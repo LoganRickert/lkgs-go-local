@@ -72,6 +72,32 @@ def test_playlist_json_import_links_a_photo_and_lists_covers():
     assert match["count"] == 1
 
 
+def test_playlist_membership_save_leaves_the_rest_of_the_photo():
+    app = create_app()
+    client = TestClient(app)
+    uploaded = client.post("/api/photos", files=[("files", ("window.png", _png(), "image/png"))])
+    assert uploaded.status_code == 200, uploaded.text
+    photo_id = uploaded.json()[0]["id"]
+    focused = client.patch(f"/api/photos/{photo_id}", json={"focus": 0.33})
+    assert focused.status_code == 200, focused.text
+    assert focused.json()["focus"] == 0.33
+    playlist = client.post("/api/playlists", json={"name": "Evening"})
+    assert playlist.status_code == 200, playlist.text
+    before = client.get("/api/jobs")
+    assert before.status_code == 200, before.text
+    assigned = client.patch(f"/api/photos/{photo_id}", json={"playlist_ids": [playlist.json()["id"]]})
+    assert assigned.status_code == 200, assigned.text
+    assert assigned.json()["playlist_ids"] == [playlist.json()["id"]]
+    assert assigned.json()["focus"] == 0.33
+    again = client.get(f"/api/photos/{photo_id}")
+    assert again.status_code == 200, again.text
+    assert again.json()["focus"] == 0.33
+    assert again.json()["playlist_ids"] == [playlist.json()["id"]]
+    after = client.get("/api/jobs")
+    assert after.status_code == 200, after.text
+    assert [job["id"] for job in after.json()] == [job["id"] for job in before.json()]
+
+
 def test_photo_list_pages_without_loading_the_rest():
     app = create_app()
     client = TestClient(app)
@@ -327,6 +353,143 @@ def test_health_and_upload_queue():
 
     blocked = client.post("/api/playlists", json={"transition": "Wipe", "transition_duration_ms": 100})
     assert blocked.status_code == 400
+
+
+def test_a_restart_fails_a_display_left_running():
+    from app.models import Job, Photo
+    from app.services.jobs import recover_interrupted_jobs
+
+    app = create_app()
+    session = app.state.session_factory()
+    photo = Photo(title="image", depth_status="running", video_status="rendering")
+    session.add(photo)
+    session.flush()
+    display = Job(
+        kind="display",
+        status="running",
+        photo_id=photo.id,
+        message="Waiting for the player to restart after display_qs11x6a0.56.jpg",
+    )
+    depth = Job(kind="depth", status="running", photo_id=photo.id, message="Estimating depth")
+    video = Job(kind="video", status="running", photo_id=photo.id, message="Frame 3 of 10")
+    done = Job(kind="publish", status="done", message="Playlist is on the device")
+    session.add_all([display, depth, video, done])
+    session.commit()
+    display_id, depth_id, video_id, done_id, photo_id = display.id, depth.id, video.id, done.id, photo.id
+    session.close()
+
+    session = app.state.session_factory()
+    recover_interrupted_jobs(session)
+    session.close()
+
+    session = app.state.session_factory()
+    try:
+        stored = session.get(Job, display_id)
+        assert stored is not None
+        assert stored.status == "failed"
+        assert stored.error == "The server stopped while this was running"
+        assert stored.finished_at is not None
+        assert stored.message.startswith("Waiting for the player")
+        assert session.get(Job, depth_id).status == "failed"
+        assert session.get(Job, video_id).status == "failed"
+        assert session.get(Job, done_id).status == "done"
+        saved = session.get(Photo, photo_id)
+        assert saved.depth_status == "failed"
+        assert saved.video_status == "failed"
+    finally:
+        session.close()
+
+
+def test_library_show_separates_photos_and_videos():
+    from app.models import Photo
+
+    app = create_app()
+    client = TestClient(app)
+    session = app.state.session_factory()
+    session.add(Photo(title="Still", media_type="photo", depth_status="done"))
+    session.add(Photo(title="Clip", media_type="video", depth_status="done"))
+    session.commit()
+    session.close()
+    photos = client.get("/api/photos?kind=photo")
+    videos = client.get("/api/photos?kind=video")
+    library = client.get("/api/photos")
+    assert photos.status_code == 200
+    assert {item["title"] for item in photos.json()} == {"Still"}
+    assert {item["title"] for item in videos.json()} == {"Clip"}
+    assert {item["title"] for item in library.json()} >= {"Still", "Clip"}
+
+
+def test_upside_down_turns_a_sent_photo_and_leaves_a_video(monkeypatch):
+    from app.models import Device, Photo, Playlist, PlaylistItem
+    from app.services.jobs import enqueue
+    from app.services.protocol import DeviceReply
+    from app.services.publish import _place, publish_playlist
+
+    sent = []
+
+    class FakeClient:
+        def __init__(self, ip: str, timeout: float = 8.0) -> None:
+            self.ip = ip
+
+        def getm(self, url: str) -> DeviceReply:
+            sent.append(url.rsplit("/", 1)[-1])
+            return DeviceReply({"ack": 0})
+
+        def call(self, cmd: str, val=None) -> DeviceReply:
+            return DeviceReply({"ack": 0})
+
+    monkeypatch.setattr("app.services.publish.GoClient", FakeClient)
+    monkeypatch.setattr("app.services.publish.wait_for_fetch", lambda *args, **kwargs: True)
+    monkeypatch.setattr("app.services.publish._pause", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.services.publish._wait_ready", lambda *args, **kwargs: None)
+
+    app = create_app()
+    client = TestClient(app)
+    settings = app.state.settings
+    image = Image.new("RGB", (4, 2), (0, 0, 0))
+    image.putpixel((0, 0), (255, 0, 0))
+    quilt = settings.library_dir / "turned.png"
+    quilt.parent.mkdir(parents=True, exist_ok=True)
+    image.save(quilt, format="PNG")
+    video = settings.library_dir / "clip.mp4"
+    video.write_bytes(b"video-bytes")
+    session = app.state.session_factory()
+    photo = Photo(title="Still", quilt_path=str(quilt), depth_status="done", settings_hash="still", media_type="photo")
+    clip = Photo(title="Clip", quilt_path=str(video), depth_status="done", settings_hash="clip", media_type="video")
+    playlist = Playlist(name="Turn", transition="HardCut", duration_ms=8000)
+    device = Device(ip="10.0.0.9", label="Go", orientation="upside_down")
+    session.add_all([photo, clip, playlist, device])
+    session.flush()
+    session.add(PlaylistItem(playlist_id=playlist.id, photo_id=photo.id, position=0))
+    session.add(PlaylistItem(playlist_id=playlist.id, photo_id=clip.id, position=1))
+    session.commit()
+    photo_id, playlist_id, device_id = photo.id, playlist.id, device.id
+    session.close()
+
+    saved = client.patch(f"/api/devices/{device_id}", json={"orientation": "sideways"})
+    assert saved.status_code == 400
+    kept = client.patch(f"/api/devices/{device_id}", json={"orientation": "upside_down"})
+    assert kept.status_code == 200
+    assert kept.json()["orientation"] == "upside_down"
+
+    session = app.state.session_factory()
+    job = enqueue(session, "publish", playlist_id=playlist_id, device_id=device_id, force=False, message="Queued")
+    publish_playlist(session, settings, job)
+    session.close()
+
+    published = settings.publish_dir / "display_001_qs11x6a0.56.png"
+    turned = Image.open(published)
+    assert turned.getpixel((3, 1)) == (255, 0, 0)
+    assert turned.getpixel((0, 0)) == (0, 0, 0)
+    turned.close()
+    copied = settings.publish_dir / "display_video_01_qs11x6a0.56.mp4"
+    assert copied.read_bytes() == b"video-bytes"
+    assert "display_001_qs11x6a0.56.png" in sent
+    assert "display_video_01_qs11x6a0.56.mp4" in sent
+
+    again = settings.publish_dir / "again.mp4"
+    _place(settings, str(video), again.name, upside_down=True)
+    assert again.read_bytes() == b"video-bytes"
 
 
 def test_failed_display_is_saved_before_the_error_is_logged(monkeypatch):
@@ -684,18 +847,63 @@ def test_playlist_play_does_not_send_a_quilt_sidecar(monkeypatch):
     session.close()
 
 
-def test_volume_defaults_to_minus_five_decibels():
+def test_volume_defaults_to_minus_twenty_five_decibels():
     app = create_app()
     client = TestClient(app)
     response = client.post("/api/photos", files=[("files", ("portrait.png", _png(), "image/png"))])
     assert response.status_code == 200, response.text
     photo = response.json()[0]
-    assert photo["audio_gain_db"] == -5
+    assert photo["audio_gain_db"] == -25
     louder = client.patch(f"/api/photos/{photo['id']}", json={"audio_gain_db": 40})
     assert louder.status_code == 200, louder.text
     assert louder.json()["audio_gain_db"] == 10
     quieter = client.patch(f"/api/photos/{photo['id']}", json={"audio_gain_db": -90})
     assert quieter.json()["audio_gain_db"] == -60
+
+
+def test_a_time_past_the_video_becomes_the_video_length():
+    from app.models import Photo
+
+    app = create_app()
+    client = TestClient(app)
+    session = app.state.session_factory()
+    photo = Photo(title="Clip", media_type="video", source_duration=12.5, clip_start=0, clip_end=12.5, depth_status="done")
+    session.add(photo)
+    session.commit()
+    photo_id = photo.id
+    session.close()
+
+    too_long = client.patch(f"/api/photos/{photo_id}", json={"clip_start": 40, "clip_end": 80})
+    assert too_long.status_code == 200, too_long.text
+    assert too_long.json()["source_duration"] == 12.5
+    assert too_long.json()["clip_start"] == 12.5
+    assert too_long.json()["clip_end"] == 12.5
+    shorter = client.patch(f"/api/photos/{photo_id}", json={"clip_start": 1, "clip_end": 4})
+    assert shorter.status_code == 200, shorter.text
+    assert shorter.json()["clip_start"] == 1
+    assert shorter.json()["clip_end"] == 4
+
+
+def test_a_video_can_turn_depth_interpolation_off_and_limit_the_skip():
+    from app.models import Photo
+
+    app = create_app()
+    client = TestClient(app)
+    session = app.state.session_factory()
+    photo = Photo(title="Clip", media_type="video", depth_status="done")
+    session.add(photo)
+    session.commit()
+    photo_id = photo.id
+    session.close()
+
+    saved = client.patch(f"/api/photos/{photo_id}", json={"depth_interpolate": False, "depth_stride": 900})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["depth_interpolate"] is False
+    assert saved.json()["depth_stride"] == 240
+    again = client.patch(f"/api/photos/{photo_id}", json={"depth_interpolate": True, "depth_stride": 12})
+    assert again.status_code == 200, again.text
+    assert again.json()["depth_interpolate"] is True
+    assert again.json()["depth_stride"] == 12
 
 
 def test_cancel_stops_a_queued_depth_and_names_it():
@@ -920,7 +1128,7 @@ def test_heif_original_orientation_is_applied():
     assert turned.info.get("original_orientation") is None
 
 
-def test_saved_photo_with_an_orientation_tag_is_straightened_on_read():
+def test_a_later_read_does_not_rewrite_orientation():
     from sqlalchemy import select, update
 
     from app.models import Job, Photo
@@ -935,6 +1143,7 @@ def test_saved_photo_with_an_orientation_tag_is_straightened_on_read():
     exif = image.getexif()
     exif[0x0112] = 6
     image.save(source, format="PNG", exif=exif)
+    width, height = Image.open(source).size
 
     session = app.state.session_factory()
     session.execute(update(Photo).where(Photo.id == photo_id).values(depth_status="done"))
@@ -942,19 +1151,19 @@ def test_saved_photo_with_an_orientation_tag_is_straightened_on_read():
     session.commit()
     session.close()
 
+    listed = client.get("/api/photos")
+    assert listed.status_code == 200, listed.text
     body = client.get(f"/api/photos/{photo_id}")
     assert body.status_code == 200, body.text
     photo = body.json()
-    assert photo["image_width"] == 20
-    assert photo["image_height"] == 40
-    assert photo["depth_status"] == "queued"
+    assert photo["depth_status"] == "done"
     stored = Image.open(source)
-    assert stored.size == (20, 40)
-    assert stored.getexif().get(0x0112) in {None, 1}
+    assert stored.size == (width, height)
+    assert stored.getexif().get(0x0112) == 6
     session = app.state.session_factory()
     queued = session.scalars(select(Job).where(Job.photo_id == photo_id, Job.kind == "depth", Job.status == "queued")).all()
     session.close()
-    assert len(queued) == 1
+    assert queued == []
 
 
 def test_rotate_turns_the_photo_and_its_layers():
@@ -1006,3 +1215,240 @@ def test_rotate_turns_the_photo_and_its_layers():
     assert quilt.status_code == 200, quilt.text
     refused = client.post(f"/api/photos/{quilt.json()['id']}/rotate", json={"direction": "cw"})
     assert refused.status_code == 400
+
+
+def test_side_by_side_depth_keeps_one_eye_and_the_slider():
+    app = create_app()
+    client = TestClient(app)
+    raw = io.BytesIO()
+    Image.new("RGB", (40, 20), (10, 20, 30)).save(raw, format="PNG")
+    uploaded = client.post(
+        "/api/photos",
+        data={"stereo_pack": "lr", "stereo_eye": "lr"},
+        files=[("files", ("pair.png", raw.getvalue(), "image/png"))],
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    photo_id = uploaded.json()[0]["id"]
+
+    def estimator(rgb):
+        assert rgb.shape[0] == rgb.shape[1]
+        return np.full(rgb.shape[:2], 0.4, np.float32)
+
+    session = app.state.session_factory()
+    try:
+        while run_available(session, app.state.settings, estimator=estimator):
+            pass
+    finally:
+        session.close()
+    ready = client.get(f"/api/photos/{photo_id}").json()
+    assert ready["image_width"] == ready["image_height"]
+    assert ready["depth_scale"] == 75
+    scaled = client.patch(f"/api/photos/{photo_id}", json={"depth_scale": 67.2})
+    assert scaled.status_code == 200, scaled.text
+    assert scaled.json()["depth_scale"] == 67.2
+    client.post(f"/api/photos/{photo_id}/retry")
+    session = app.state.session_factory()
+    try:
+        while run_available(session, app.state.settings, estimator=estimator):
+            pass
+    finally:
+        session.close()
+    again = client.get(f"/api/photos/{photo_id}").json()
+    assert again["depth_scale"] == 67.2
+    assert again["image_width"] == again["image_height"]
+    raft = client.patch(f"/api/photos/{photo_id}", json={"depth_source": "raft"})
+    assert raft.status_code == 200, raft.text
+    assert raft.json()["depth_source"] == "raft"
+    assert raft.json()["depth_status"] == "queued"
+    defom = client.patch(f"/api/photos/{photo_id}", json={"depth_source": "defom"})
+    assert defom.status_code == 200, defom.text
+    assert defom.json()["depth_source"] == "defom"
+    plain = client.post("/api/photos", files=[("files", ("single.png", _png(), "image/png"))])
+    rejected = client.patch(f"/api/photos/{plain.json()[0]['id']}", json={"depth_source": "raft"})
+    assert rejected.status_code == 400
+    rejected_defom = client.patch(f"/api/photos/{plain.json()[0]['id']}", json={"depth_source": "defom"})
+    assert rejected_defom.status_code == 400
+
+
+def test_an_upload_can_be_marked_side_by_side():
+    app = create_app()
+    client = TestClient(app)
+    uploaded = client.post(
+        "/api/photos",
+        data={"stereo_pack": "tb", "stereo_eye": "rl"},
+        files=[("files", ("pair.png", _png(), "image/png"))],
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    photo = uploaded.json()[0]
+    assert photo["stereo_pack"] == "tb"
+    assert photo["stereo_eye"] == "rl"
+    plain = client.post("/api/photos", files=[("files", ("single.png", _png(), "image/png"))])
+    assert plain.json()[0]["stereo_pack"] == ""
+    assert plain.json()[0]["stereo_eye"] == ""
+    rejected = client.post(
+        "/api/photos",
+        data={"stereo_pack": "diagonal", "stereo_eye": "lr"},
+        files=[("files", ("bad.png", _png(), "image/png"))],
+    )
+    assert rejected.status_code == 400
+
+
+def test_an_existing_item_can_be_marked_side_by_side():
+    app = create_app()
+    client = TestClient(app)
+    uploaded = client.post("/api/photos", files=[("files", ("pair.png", _png(), "image/png"))])
+    assert uploaded.status_code == 200, uploaded.text
+    photo_id = uploaded.json()[0]["id"]
+    marked = client.patch(f"/api/photos/{photo_id}", json={"stereo_pack": "lr", "stereo_eye": "lr"})
+    assert marked.status_code == 200, marked.text
+    assert marked.json()["stereo_pack"] == "lr"
+    assert marked.json()["stereo_eye"] == "lr"
+    assert marked.json()["depth_status"] == "queued"
+    rejected = client.patch(f"/api/photos/{photo_id}", json={"stereo_pack": "lr", "stereo_eye": "middle"})
+    assert rejected.status_code == 400
+    chosen = client.patch(f"/api/photos/{photo_id}", json={"depth_source": "defom"})
+    assert chosen.status_code == 200, chosen.text
+    cleared = client.patch(f"/api/photos/{photo_id}", json={"stereo_pack": "", "stereo_eye": ""})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["stereo_pack"] == ""
+    assert cleared.json()["stereo_eye"] == ""
+    assert cleared.json()["depth_source"] == ""
+
+
+def test_display_photo_on_a_video_sends_the_frame(monkeypatch):
+    from app.models import Device, Job, Photo
+    from app.services.protocol import DeviceReply
+    from app.services.publish import publish_single
+
+    sent: list[str] = []
+
+    class FakeClient:
+        def __init__(self, ip: str, timeout: float = 8.0) -> None:
+            self.ip = ip
+
+        def getm(self, url: str) -> DeviceReply:
+            sent.append(url.rsplit("/", 1)[-1])
+            return DeviceReply({"ack": 0})
+
+        def call(self, cmd: str, val=None) -> DeviceReply:
+            return DeviceReply({"ack": 0})
+
+    monkeypatch.setattr("app.services.publish.GoClient", FakeClient)
+    monkeypatch.setattr("app.services.publish.wait_for_fetch", lambda *args, **kwargs: True)
+    monkeypatch.setattr("app.services.publish._pause", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.services.publish._wait_ready", lambda *args, **kwargs: None)
+
+    app = create_app()
+    client = TestClient(app)
+    chosen = client.put("/api/settings", json={"video_preset": "1k"})
+    assert chosen.status_code == 200, chosen.text
+    settings = app.state.settings
+    session = app.state.session_factory()
+    photo = Photo(title="Clip", media_type="video", depth_status="queued")
+    device = Device(ip="10.0.0.4", label="Go")
+    session.add_all([photo, device])
+    session.flush()
+    folder = settings.library_dir / str(photo.id)
+    folder.mkdir(parents=True, exist_ok=True)
+    portrait = folder / "portrait.jpg"
+    depth = folder / "depth.png"
+    video = folder / "clip.mp4"
+    Image.new("RGB", (40, 60), (30, 60, 90)).save(portrait, format="JPEG", quality=90)
+    Image.new("L", (40, 60), 140).save(depth)
+    video.write_bytes(b"video-bytes")
+    photo.portrait_path = str(portrait)
+    photo.depth_path = str(depth)
+    photo.quilt_path = str(video)
+    photo.image_width = 40
+    photo.image_height = 60
+    session.commit()
+    photo_id, device_id = photo.id, device.id
+    session.close()
+
+    early = client.post(f"/api/photos/{photo_id}/display", json={"device_id": device_id, "as_photo": True})
+    assert early.status_code == 409
+
+    session = app.state.session_factory()
+    ready = session.get(Photo, photo_id)
+    assert ready is not None
+    ready.depth_status = "done"
+    session.commit()
+    session.close()
+
+    started = client.post(f"/api/photos/{photo_id}/display", json={"device_id": device_id, "as_photo": True})
+    assert started.status_code == 200, started.text
+    session = app.state.session_factory()
+    job = session.get(Job, started.json()["job_id"])
+    assert job is not None
+    assert job.as_photo is True
+    publish_single(session, settings, job)
+    stored = session.get(Photo, photo_id)
+    assert stored is not None
+    assert stored.quilt_path == str(video)
+    session.close()
+    assert video.read_bytes() == b"video-bytes"
+    assert sent
+    assert sent[0].startswith("display_")
+    assert sent[0].endswith(".jpg")
+    assert "display_video" not in sent[0]
+    assert (settings.publish_dir / sent[0]).is_file()
+
+
+def test_a_vr_photo_downloads_the_left_eye_height_map():
+    from sqlalchemy import update
+
+    from app.models import Photo
+
+    app = create_app()
+    client = TestClient(app)
+    raw = io.BytesIO()
+    Image.new("RGB", (40, 20), (8, 8, 8)).save(raw, format="PNG")
+    uploaded = client.post(
+        "/api/photos",
+        data={"stereo_pack": "lr", "stereo_eye": "lr"},
+        files=[("files", ("pair.png", raw.getvalue(), "image/png"))],
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    photo_id = uploaded.json()[0]["id"]
+    height = Image.new("L", (40, 20), 0)
+    for x in range(20, 40):
+        for y in range(20):
+            height.putpixel((x, y), 255)
+    depth = app.state.settings.library_dir / str(photo_id) / "depth.png"
+    height.save(depth)
+    session = app.state.session_factory()
+    session.execute(update(Photo).where(Photo.id == photo_id).values(depth_path=str(depth), depth_status="done"))
+    session.commit()
+    session.close()
+
+    downloaded = client.get(f"/api/photos/{photo_id}/height")
+    assert downloaded.status_code == 200, downloaded.text
+    assert "attachment" in downloaded.headers["content-disposition"]
+    assert downloaded.headers["content-disposition"].endswith('-height.png"')
+    opened = Image.open(io.BytesIO(downloaded.content))
+    from app.services.decks import preset_layout
+
+    tile = preset_layout("4k")
+    assert opened.size == (tile["tile_width"], tile["tile_height"])
+    assert opened.getpixel((opened.size[0] // 2, opened.size[1] // 2)) == 0
+    plain = client.post("/api/photos", files=[("files", ("single.png", _png(), "image/png"))])
+    refused = client.get(f"/api/photos/{plain.json()[0]['id']}/height")
+    assert refused.status_code == 400
+
+
+def test_replacing_a_published_file_leaves_an_open_download_intact():
+    from app.services.publish import _place
+
+    app = create_app()
+    settings = app.state.settings
+    old = settings.data_dir / "old-src.bin"
+    new = settings.data_dir / "new-src.bin"
+    old.write_bytes(b"a" * 1000)
+    new.write_bytes(b"b" * 4)
+    _place(settings, str(old), "shown.bin")
+    opened = (settings.publish_dir / "shown.bin").open("rb")
+    _place(settings, str(new), "shown.bin")
+    assert opened.read() == b"a" * 1000
+    opened.close()
+    assert (settings.publish_dir / "shown.bin").read_bytes() == b"b" * 4
+    assert list(settings.publish_dir.glob(".shown.bin.*.writing")) == []

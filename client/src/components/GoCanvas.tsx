@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Layer } from "../api";
-import { TILE_HEIGHT, TILE_WIDTH, focusRgb, framePlacement } from "../frame";
+import { TILE_HEIGHT, TILE_WIDTH, focusRgb } from "../frame";
+import { paintFrame } from "../project";
 import { gradeRect, type Grade } from "../grade";
 import { drawLayerBox, drawLayerText, layerFont, layersInDepthOrder, loadLayerFonts } from "../layerDraw";
 
@@ -13,6 +14,9 @@ type Props = {
   zoom: number;
   focus: number;
   showFocus: boolean;
+  stereoPack?: "" | "lr" | "tb";
+  stereoEye?: "" | "lr" | "rl";
+  viewRoll?: number;
   grade: Grade;
   layers: Layer[];
   activeLayer: number | null;
@@ -25,7 +29,7 @@ type Drag =
   | { mode: "move"; x: number; y: number; layerX: number; layerY: number; layerW: number; layerH: number; index: number }
   | { mode: "resize"; x: number; y: number; layerX: number; layerY: number; layerW: number; layerH: number; index: number };
 
-export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showFocus, grade, layers, activeLayer, onLayerChange, onPan }: Props) {
+export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showFocus, stereoPack = "", stereoEye = "", viewRoll = 0, grade, layers, activeLayer, onLayerChange, onPan }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const drag = useRef<Drag | null>(null);
   const [fontTick, setFontTick] = useState(0);
@@ -44,22 +48,16 @@ export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showF
     ctx.fillStyle = "#111";
     ctx.fillRect(0, 0, width, height);
     if (!image) return;
-    const box = framePlacement(image.naturalWidth, image.naturalHeight, fitMode, panX, panY, zoom, width, height);
-    const destX = box.destX * width;
-    const destY = box.destY * height;
-    const destW = box.destW * width;
-    const destH = box.destH * height;
-    ctx.drawImage(image, box.srcX, box.srcY, box.srcW, box.srcH, destX, destY, destW, destH);
-    gradeRect(ctx, destX, destY, destW, destH, grade);
+    const placed = paintFrame(ctx, image, fitMode, panX, panY, zoom, width, height, stereoPack, stereoEye, viewRoll);
+    gradeRect(ctx, placed.x, placed.y, placed.w, placed.h, grade);
     const depthPixels = depth && (showFocus || layers.some((layer) => layer.enabled && layer.sliced))
-      ? framedDepth(depth, fitMode, panX, panY, zoom, width, height)
+      ? framedDepth(depth, fitMode, panX, panY, zoom, width, height, stereoPack, stereoEye, viewRoll)
       : null;
     if (depth && depthPixels && showFocus) {
-      const depthBox = framePlacement(depth.naturalWidth, depth.naturalHeight, fitMode, panX, panY, zoom, width, height);
-      const depthX = depthBox.destX * width;
-      const depthY = depthBox.destY * height;
-      const depthW = depthBox.destW * width;
-      const depthH = depthBox.destH * height;
+      const depthX = placed.x;
+      const depthY = placed.y;
+      const depthW = placed.w;
+      const depthH = placed.h;
       const mask = document.createElement("canvas");
       mask.width = width;
       mask.height = height;
@@ -149,7 +147,7 @@ export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showF
     return () => {
       cancel = true;
     };
-  }, [image, depth, fitMode, panX, panY, zoom, focus, showFocus, grade.brightness, grade.contrast, grade.saturation, grade.warmth, grade.tint, grade.hue, layers, activeLayer, fontTick]);
+  }, [image, depth, fitMode, panX, panY, zoom, focus, showFocus, stereoPack, stereoEye, viewRoll, grade.brightness, grade.contrast, grade.saturation, grade.warmth, grade.tint, grade.hue, layers, activeLayer, fontTick]);
 
   return (
     <canvas
@@ -208,24 +206,16 @@ function framedDepth(
   zoom: number,
   width: number,
   height: number,
+  pack: "" | "lr" | "tb",
+  eye: "" | "lr" | "rl",
+  roll: number,
 ): Uint8ClampedArray | null {
   const sample = document.createElement("canvas");
   sample.width = width;
   sample.height = height;
   const sampleCtx = sample.getContext("2d", { willReadFrequently: true });
   if (!sampleCtx) return null;
-  const box = framePlacement(depth.naturalWidth, depth.naturalHeight, fitMode, panX, panY, zoom, width, height);
-  sampleCtx.drawImage(
-    depth,
-    box.srcX,
-    box.srcY,
-    box.srcW,
-    box.srcH,
-    box.destX * width,
-    box.destY * height,
-    box.destW * width,
-    box.destH * height,
-  );
+  paintFrame(sampleCtx, depth, fitMode, panX, panY, zoom, width, height, pack, eye, roll);
   return sampleCtx.getImageData(0, 0, width, height).data;
 }
 

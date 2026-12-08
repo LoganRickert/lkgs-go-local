@@ -49,6 +49,12 @@ export type Photo = {
   tint: number;
   hue: number;
   depth_scale: number;
+  depth_edge: "" | "black" | "background";
+  stereo_pack: "" | "lr" | "tb";
+  stereo_eye: "" | "lr" | "rl";
+  depth_source: "" | "raft" | "defom";
+  depth_interpolate: boolean;
+  depth_stride: number;
   suggested_depth_scale: number;
   output_format: string | null;
   image_width: number;
@@ -56,7 +62,9 @@ export type Photo = {
   depth_status: string;
   clip_start: number;
   clip_end: number;
+  source_duration: number;
   video_rotation: number;
+  view_roll: number;
   audio_gain_db: number;
   video_frame: number;
   video_status: string;
@@ -83,6 +91,7 @@ export type Device = {
   last_offline_at: string | null;
   last_playlist_id: number | null;
   last_playlist_name: string | null;
+  orientation: "normal" | "upside_down";
   solo_photo_title: string | null;
   last_diagnostics_at: string | null;
   diagnostics: Record<string, { ok?: boolean; ack?: number; val?: unknown; error?: string }> | null;
@@ -191,6 +200,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return response as unknown as T;
 }
 
+let activeJobsAt = 0;
+let activeJobsToken = 0;
+let activeJobsCache: Job[] | null = null;
+let activeJobsPending: Promise<Job[]> | null = null;
+
 export const api = {
   session: () => request<{ passphrase_enabled: boolean; video_enabled: boolean }>("/api/session"),
   login: (passphrase: string) =>
@@ -200,6 +214,8 @@ export const api = {
   addDevice: (ip: string, label: string) =>
     request<Device>("/api/devices", { method: "POST", body: JSON.stringify({ ip, label: label || null }) }),
   device: (id: number) => request<Device>(`/api/devices/${id}`),
+  saveDevice: (id: number, orientation: "normal" | "upside_down") =>
+    request<Device>(`/api/devices/${id}`, { method: "PATCH", body: JSON.stringify({ orientation }) }),
   diagnostics: (id: number) => request<Device>(`/api/devices/${id}/diagnostics`, { method: "POST" }),
   info: (id: number) => request<{ ok: boolean }>(`/api/devices/${id}/info`, { method: "POST", body: JSON.stringify({ confirm: true }) }),
   reboot: (id: number) => request<{ ok: boolean }>(`/api/devices/${id}/reboot`, { method: "POST", body: JSON.stringify({ confirm: true }) }),
@@ -217,10 +233,14 @@ export const api = {
   photo: (id: number) => request<Photo>(`/api/photos/${id}`),
   savePhoto: (id: number, body: unknown) => request<Photo>(`/api/photos/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deletePhoto: (id: number) => request<{ ok: boolean }>(`/api/photos/${id}`, { method: "DELETE" }),
-  uploadPhoto: (file: File, onProgress?: (loaded: number, total: number) => void) =>
+  uploadPhoto: (file: File, stereo?: { pack: "" | "lr" | "tb"; eye: "" | "lr" | "rl" }, onProgress?: (loaded: number, total: number) => void) =>
     new Promise<Photo>((resolve, reject) => {
       const data = new FormData();
       data.append("files", file);
+      if (stereo?.pack) {
+        data.append("stereo_pack", stereo.pack);
+        data.append("stereo_eye", stereo.eye);
+      }
       const xhr = new XMLHttpRequest();
       xhr.open("POST", "/api/photos");
       xhr.withCredentials = true;
@@ -256,7 +276,7 @@ export const api = {
   },
   uploadVideo: async (
     file: File,
-    clip: { start: number; end: number; rotation: number },
+    clip: { start: number; end: number; rotation: number; stereo_pack?: "" | "lr" | "tb"; stereo_eye?: "" | "lr" | "rl" },
     onProgress?: (loaded: number, total: number) => void,
   ) => {
     const started = await request<{ id: string; size: number }>("/api/uploads", {
@@ -285,21 +305,27 @@ export const api = {
   rotatePhoto: (id: number, direction: "cw" | "ccw") =>
     request<Photo>(`/api/photos/${id}/rotate`, { method: "POST", body: JSON.stringify({ direction }) }),
   render: (id: number) => request<{ job_id: number }>(`/api/photos/${id}/render`, { method: "POST" }),
+  applyAudio: (id: number, gain: number) =>
+    request<Photo>(`/api/photos/${id}/audio`, { method: "POST", body: JSON.stringify({ audio_gain_db: gain }) }),
   retry: (id: number) => request<{ job_id: number }>(`/api/photos/${id}/retry`, { method: "POST" }),
   syncPhoto: (id: number, deviceId: number) =>
     request<{ job_id: number }>(`/api/photos/${id}/sync`, { method: "POST", body: JSON.stringify({ device_id: deviceId }) }),
-  displayPhoto: (id: number, deviceId: number, syncDisplay = false) =>
+  displayPhoto: (id: number, deviceId: number, syncDisplay = false, asPhoto = false) =>
     request<{ job_id: number }>(`/api/photos/${id}/display`, {
       method: "POST",
-      body: JSON.stringify({ device_id: deviceId, sync_display: syncDisplay }),
+      body: JSON.stringify({ device_id: deviceId, sync_display: syncDisplay, as_photo: asPhoto }),
     }),
   pushPhoto: (id: number) => request<{ job_ids: number[] }>(`/api/photos/${id}/push`, { method: "POST" }),
   job: (id: number) => request<Job>(`/api/jobs/${id}`, { cache: "no-store" }),
-  cancelJob: (id: number) =>
-    request<{ id: number; status: string; error: string; message: string }>(`/api/jobs/${id}/cancel`, {
+  cancelJob: (id: number) => {
+    activeJobsToken += 1;
+    activeJobsCache = null;
+    activeJobsAt = 0;
+    return request<{ id: number; status: string; error: string; message: string }>(`/api/jobs/${id}/cancel`, {
       method: "POST",
       cache: "no-store",
-    }),
+    });
+  },
   playlists: () => request<Playlist[]>("/api/playlists"),
   playlist: (id: number) => request<Playlist>(`/api/playlists/${id}`),
   createPlaylist: (body: unknown) => request<Playlist>("/api/playlists", { method: "POST", body: JSON.stringify(body) }),
@@ -310,10 +336,10 @@ export const api = {
     request<Playlist>(`/api/playlists/${id}/items`, { method: "PUT", body: JSON.stringify({ items }) }),
   addPlaylistPhotos: (id: number, photoIds: number[]) =>
     request<Playlist>(`/api/playlists/${id}/photos`, { method: "POST", body: JSON.stringify({ photo_ids: photoIds }) }),
-  publish: (id: number, deviceId: number, sync: boolean) =>
+  publish: (id: number, deviceId: number, sync: boolean, shuffle = false) =>
     request<{ job_id: number }>(`/api/playlists/${id}/publish`, {
       method: "POST",
-      body: JSON.stringify({ device_id: deviceId, sync }),
+      body: JSON.stringify({ device_id: deviceId, sync, shuffle }),
     }),
   importPlaylist: (file: File) => {
     const data = new FormData();
@@ -323,8 +349,27 @@ export const api = {
       body: data,
     });
   },
-  jobs: (active = false) =>
-    request<Job[]>(`/api/jobs?active=${active ? "true" : "false"}`, { cache: "no-store" }),
+  jobs: (active = false) => {
+    if (!active) return request<Job[]>(`/api/jobs?active=false`, { cache: "no-store" });
+    const now = Date.now();
+    if (activeJobsPending) return activeJobsPending;
+    if (activeJobsCache && now - activeJobsAt < 3000) return Promise.resolve(activeJobsCache);
+    const token = activeJobsToken;
+    activeJobsAt = now;
+    activeJobsPending = request<Job[]>(`/api/jobs?active=true`, { cache: "no-store" })
+      .then((jobs) => {
+        if (token === activeJobsToken) activeJobsCache = jobs;
+        return jobs;
+      })
+      .catch((error: unknown) => {
+        if (token === activeJobsToken) activeJobsAt = 0;
+        throw error;
+      })
+      .finally(() => {
+        activeJobsPending = null;
+      });
+    return activeJobsPending;
+  },
   settings: () => request<Settings>("/api/settings"),
   saveSettings: (body: unknown) => request<Settings>("/api/settings", { method: "PUT", body: JSON.stringify(body) }),
 };

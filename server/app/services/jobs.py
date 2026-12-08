@@ -45,6 +45,11 @@ def start_worker(factory: sessionmaker[Session], settings: Settings) -> None:
     global _workers
     if any(thread.is_alive() for thread in _workers):
         return
+    session = factory()
+    try:
+        recover_interrupted_jobs(session)
+    finally:
+        session.close()
     _stop.clear()
     _workers = [
         threading.Thread(
@@ -60,6 +65,29 @@ def start_worker(factory: sessionmaker[Session], settings: Settings) -> None:
 
 def stop_worker() -> None:
     _stop.set()
+
+
+def recover_interrupted_jobs(session: Session) -> None:
+    """A restart kills the thread that owned a running job. Leave it failed, not Running."""
+
+    running = list(session.scalars(select(Job).where(Job.status == "running")))
+    if not running:
+        return
+    finished = datetime.now(timezone.utc)
+    for job in running:
+        job.status = "failed"
+        job.error = "The server stopped while this was running"
+        job.finished_at = finished
+        if not job.photo_id:
+            continue
+        photo = session.get(Photo, job.photo_id)
+        if photo is None:
+            continue
+        if job.kind == "depth" and photo.depth_status in {"queued", "running"}:
+            photo.depth_status = "failed"
+        if job.kind == "video" and photo.video_status == "rendering":
+            photo.video_status = "failed"
+    session.commit()
 
 
 def run_available(
@@ -216,26 +244,16 @@ def _run_depth(session: Session, settings: Settings, job: Job, estimator) -> Non
         raise RuntimeError("photo is missing")
     photo.depth_status = "running"
     session.commit()
-    from app.services.depth import prepare_rgb
-    from app.services.library_store import bake_source_orientation
+    from app.services.depth import load_upright_rgb
     from app.services.settings_store import get_value
 
-    if photo.media_type != "video" and bake_source_orientation(photo):
-        session.commit()
     if photo.media_type == "video":
         _run_video_still(session, settings, job, photo, estimator)
         return
-    rgb = prepare_rgb(photo.source_path)
-    if estimator is None:
-        from app.services.depth import estimate
-
-        model_name = str(get_value(session, "depth_model"))
-        try:
-            depth = estimate(rgb, model_name, settings.model_dir)
-        except ModuleNotFoundError as exc:
-            raise RuntimeError("Depth Anything needs the depth extra. Install server[depth].") from exc
-    else:
-        depth = estimator(rgb)
+    keep_scale = float(photo.depth_scale)
+    keep_focus = float(photo.focus)
+    keep_framing = bool(photo.depth_path and Path(photo.depth_path).is_file())
+    rgb, depth = _estimate_view(session, settings, photo, load_upright_rgb(photo.source_path), estimator)
     folder = photo_dir(settings, photo.id)
     portrait = folder / "portrait.jpg"
     depth_path = folder / "depth.png"
@@ -248,9 +266,13 @@ def _run_depth(session: Session, settings: Settings, job: Job, estimator) -> Non
     photo.depth_path = str(depth_path)
     photo.image_width = int(rgb.shape[1])
     photo.image_height = int(rgb.shape[0])
-    photo.focus = subject_focus(depth)
     scale = float(get_value(session, "default_depth"))
-    photo.depth_scale = scale
+    if keep_framing:
+        photo.depth_scale = keep_scale
+        photo.focus = keep_focus
+    else:
+        photo.focus = subject_focus(depth)
+        photo.depth_scale = scale
     photo.suggested_depth_scale = scale
     write_thumbnail(rgb, photo, thumb)
     photo.thumb_path = str(thumb)
@@ -303,6 +325,99 @@ def _write_quilt(session: Session, settings: Settings, photo: Photo) -> None:
     photo.settings_hash = settings_hash(photo, list(photo.layers))
 
 
+def render_video_frame(session: Session, settings: Settings, photo: Photo) -> tuple[Path, Path]:
+    """Quilt the pulled frame. The saved video file stays where it is."""
+
+    from app.services.settings_store import get_value
+
+    preset = str(get_value(session, "video_preset"))
+    quality = int(get_value(session, "jpeg_quality"))
+    folder = photo_dir(settings, photo.id)
+    return render_photo(photo, list(photo.layers), preset, "jpg", quality, folder / "frame-quilt")
+
+
+def _estimate_view(session: Session, settings: Settings, photo: Photo, rgb, estimator, measure: bool = True):
+    """The eye we show, and its depth. A normal photo uses the whole frame.
+
+    measure is false when a video is reusing a nearby height map. The picture is still prepared.
+    """
+
+    from app.services.depth import fit_rgb
+    from app.services.stereo import crop_eye, raft_depth, split_eyes, vr180_eye
+
+    pack = getattr(photo, "stereo_pack", "") or ""
+    eye = getattr(photo, "stereo_eye", "") or ""
+    source = getattr(photo, "depth_source", "") or ""
+    if source in {"raft", "defom"}:
+        if pack not in {"lr", "tb"}:
+            raise RuntimeError(f"{'DEFOM' if source == 'defom' else 'RAFT'} needs a side by side photo")
+        left, right = split_eyes(rgb, pack, eye)
+        if estimator is not None:
+            left = fit_rgb(left)
+            right = fit_rgb(right)
+            if not measure:
+                return left, _blank_depth(left)
+            return left, estimator(left, right)
+        if source == "defom":
+            from app.services.defom import defom_depth
+
+            match = defom_depth
+        else:
+            match = raft_depth
+        if vr180_eye(left) and vr180_eye(right):
+            # The match reads detail the 960 preview would have thrown away.
+            left = fit_rgb(left, 1600)
+            right = fit_rgb(right, 1600)
+            shown = fit_rgb(left, 960)
+            if not measure:
+                return shown, _blank_depth(shown)
+            depth = match(left, right, _raft_view(session, photo))
+            if depth.shape[:2] != shown.shape[:2]:
+                import cv2
+
+                depth = cv2.resize(depth, (shown.shape[1], shown.shape[0]), interpolation=cv2.INTER_AREA)
+            return shown, depth.astype("float32")
+        left = fit_rgb(left)
+        right = fit_rgb(right)
+        if not measure:
+            return left, _blank_depth(left)
+        return left, match(left, right)
+    viewed = fit_rgb(crop_eye(rgb, pack, eye) if pack else rgb)
+    if not measure:
+        return viewed, _blank_depth(viewed)
+    return viewed, _estimate(session, settings, viewed, estimator)
+
+
+def _blank_depth(rgb):
+    import numpy as np
+
+    return np.zeros(rgb.shape[:2], np.float32)
+
+
+def _raft_view(session: Session, photo: Photo) -> dict:
+    """The flat frame RAFT should match, including the quilt's side margin."""
+
+    import math
+
+    from app.services.decks import preset_layout
+    from app.services.settings_store import get_value
+
+    preset_key = "video_preset" if photo.media_type == "video" else "output_preset"
+    layout = preset_layout(str(get_value(session, preset_key)))
+    focus = float(photo.focus)
+    reach = max(focus, 1.0 - focus) * abs(float(photo.depth_scale))
+    return {
+        "fit_mode": photo.fit_mode or "cover",
+        "pan_x": float(photo.pan_x),
+        "pan_y": float(photo.pan_y),
+        "zoom": float(photo.zoom or 1),
+        "roll": float(getattr(photo, "view_roll", 0) or 0),
+        "tile_w": int(layout["tile_width"]),
+        "tile_h": int(layout["tile_height"]),
+        "margin": int(math.ceil(reach)),
+    }
+
+
 def _estimate(session: Session, settings: Settings, rgb, estimator):
     from app.services.settings_store import get_value
 
@@ -322,7 +437,7 @@ def _run_video_still(session: Session, settings: Settings, job: Job, photo: Phot
 
     from PIL import Image
 
-    from app.services.depth import prepare_rgb
+    from app.services.depth import load_upright_rgb
     from app.services.settings_store import get_value
     from app.services.video import VideoError, extract_still
 
@@ -332,8 +447,7 @@ def _run_video_still(session: Session, settings: Settings, job: Job, photo: Phot
         extract_still(settings, Path(photo.source_path), still, float(photo.clip_start or 0), int(photo.video_rotation or 0))
     except VideoError as exc:
         raise RuntimeError(str(exc)) from exc
-    rgb = prepare_rgb(str(still))
-    depth = _estimate(session, settings, rgb, estimator)
+    rgb, depth = _estimate_view(session, settings, photo, load_upright_rgb(str(still)), estimator)
     portrait = folder / "portrait.jpg"
     depth_path = folder / "depth.png"
     thumb = folder / "thumb.jpg"
@@ -364,7 +478,6 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
 
     import json
 
-    from app.services.depth import fit_rgb
     from app.services.decks import preset_layout, quilt_sidecar
     from app.services.lenticular import weave_panel
     from app.services.quilt import render_arrays
@@ -373,9 +486,12 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
         VideoError,
         as_rgb,
         attach_source_audio,
+        blend_depth,
         clear_parts,
         close_process,
         concat_parts,
+        default_depth_stride,
+        depth_span,
         frame_total,
         open_decoder,
         open_encoder,
@@ -383,6 +499,7 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
         part_paths,
         probe_duration,
         read_frame,
+        read_indexed_frame,
         release_decoder,
         take_decoder,
     )
@@ -457,6 +574,47 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
     wrote = 0
     started = time.monotonic()
     paused = False
+    stride = 1
+    if bool(getattr(photo, "depth_interpolate", True)):
+        stored = getattr(photo, "depth_stride", None)
+        stride = min(max(int(stored if stored else default_depth_stride(fps)), 1), 240)
+    depth_cache: dict[int, object] = {}
+    source = Path(photo.source_path)
+    rotation = int(photo.video_rotation or 0)
+    measure_calls = 0
+    measure_seconds = 0.0
+    blend_frames = 0
+    blend_seconds = 0.0
+
+    def cached_depth(frame_index: int, full):
+        nonlocal measure_calls, measure_seconds
+        found = depth_cache.get(frame_index)
+        if found is not None:
+            return found
+        if full is None:
+            full = read_indexed_frame(settings, source, start, end, rotation, fps, frame_index, width, height)
+            if full is None:
+                return None
+        began = time.monotonic()
+        _shown, measured = _estimate_view(session, settings, photo, full, estimator)
+        measure_calls += 1
+        measure_seconds += time.monotonic() - began
+        depth_cache[frame_index] = measured
+        return measured
+
+    def progress(now: float) -> str:
+        remaining = None
+        if stride > 1:
+            remaining = _blend_remaining(
+                measure_calls,
+                measure_seconds,
+                blend_frames,
+                blend_seconds,
+                _pending_depth_calls(index, total, stride, set(depth_cache)),
+                total - index,
+            )
+        return _frame_progress(index, total, started, wrote, now, remaining)
+
     try:
         while index < total:
             if _db_status(session, job.id) == "cancelled":
@@ -469,8 +627,28 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
             raw = read_frame(decoder.stdout, nbytes)
             if raw is None:
                 break
-            rgb = fit_rgb(as_rgb(raw, width, height))
-            depth = _estimate(session, settings, rgb, estimator)
+            full = as_rgb(raw, width, height)
+            frame_started = time.monotonic()
+            blended = False
+            if stride <= 1:
+                rgb, depth = _estimate_view(session, settings, photo, full, estimator)
+            else:
+                key, nxt = depth_span(index, total, stride)
+                blended = index != key and index != nxt
+                for stale in [item for item in depth_cache if item != key and item != nxt]:
+                    del depth_cache[stale]
+                rgb, _skipped = _estimate_view(session, settings, photo, full, estimator, measure=False)
+                near = cached_depth(key, full if index == key else None)
+                far = near if nxt == key else cached_depth(nxt, full if index == nxt else None)
+                if near is None:
+                    raise RuntimeError("ffmpeg skipped a frame")
+                if far is None:
+                    far = near
+                depth = blend_depth(near, far, index, key, nxt)
+                if depth.shape[:2] != rgb.shape[:2]:
+                    import cv2
+
+                    depth = cv2.resize(depth, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
             quilt = weave_panel(
                 render_arrays(photo, list(photo.layers), preset, rgb, depth),
                 int(layout["columns"]),
@@ -481,11 +659,15 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
             if encoder.stdin is None:
                 raise RuntimeError("ffmpeg encoder closed")
             encoder.stdin.write(np_bytes(quilt))
+            finished = time.monotonic()
+            if blended:
+                blend_frames += 1
+                blend_seconds += finished - frame_started
             index += 1
             wrote += 1
             if _db_status(session, job.id) == "cancelled":
                 raise JobCancelled
-            job.message = _frame_progress(index, total, started, wrote, time.monotonic())
+            job.message = progress(finished)
             photo.video_frame = index
             session.commit()
         close_process(encoder)
@@ -505,7 +687,7 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
             job.status = "queued"
             job.created_at = now
             job.started_at = None
-            job.message = _frame_progress(index, total, started, wrote, time.monotonic())
+            job.message = progress(time.monotonic())
             session.commit()
             raise JobPaused
         close_process(decoder)
@@ -529,7 +711,7 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
                 start,
                 end,
                 mixed,
-                float(photo.audio_gain_db if photo.audio_gain_db is not None else -5),
+                float(photo.audio_gain_db if photo.audio_gain_db is not None else -25),
             )
         except VideoError as exc:
             mixed.unlink(missing_ok=True)
@@ -564,16 +746,63 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
         raise
 
 
-def _frame_progress(index: int, total: int, started: float, wrote: int, now: float) -> str:
+def _pending_depth_calls(index: int, total: int, stride: int, cached: set[int]) -> int:
+    """Height maps still to compute. Maps already stored for this span are not counted."""
+
+    if index >= total:
+        return 0
+    if stride <= 1:
+        return total - index
+    from app.services.video import depth_span
+
+    pending = 0
+    cursor = depth_span(index, total, stride)[0]
+    seen = 0
+    while seen <= total:
+        seen += 1
+        if cursor not in cached:
+            pending += 1
+        if cursor >= total - 1:
+            break
+        nxt = min(cursor + stride, total - 1)
+        if nxt == cursor:
+            break
+        cursor = nxt
+    return pending
+
+
+def _blend_remaining(
+    measure_calls: int,
+    measure_seconds: float,
+    blend_frames: int,
+    blend_seconds: float,
+    pending_calls: int,
+    frames_left: int,
+) -> float | None:
+    """Time left once a skipped frame has proved the in-between frames are cheap.
+
+    The height-map time is charged only to the maps still to build. Blended frames
+    use the time those skips actually took.
+    """
+
+    if blend_frames <= 0 or measure_calls <= 0 or frames_left <= 0:
+        return None
+    return (measure_seconds / measure_calls) * pending_calls + (blend_seconds / blend_frames) * frames_left
+
+
+def _frame_progress(index: int, total: int, started: float, wrote: int, now: float, remaining: float | None = None) -> str:
     """Frame count plus a remaining estimate from the average time per frame so far."""
 
     message = f"Frame {index} of {total}"
     if wrote <= 0 or index >= total:
         return message
-    elapsed = now - started
-    if elapsed <= 0:
+    if remaining is None:
+        elapsed = now - started
+        if elapsed <= 0:
+            return message
+        remaining = (elapsed / wrote) * (total - index)
+    if remaining <= 0:
         return message
-    remaining = (elapsed / wrote) * (total - index)
     return f"{message}, {_remaining_label(remaining)} left"
 
 

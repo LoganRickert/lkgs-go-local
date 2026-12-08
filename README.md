@@ -37,6 +37,16 @@ docker run --rm --name lkgs-local --network host \
   ghcr.io/loganrickert/lkgs-go-local:main-ffmpeg
 ```
 
+Depth estimation in those two images runs on the CPU. A third image, `main-ffmpeg-gpu`, runs depth and quilt weaving on the GPU and decodes video there. The file sent to the Go is still encoded with x264. It needs an NVIDIA driver and the NVIDIA container toolkit on the host. Stop the other container first. Both still use the name `lkgs-local`.
+
+```bash
+docker run --rm --name lkgs-local --network host --gpus all \
+  --env NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD/data:/data" \
+  ghcr.io/loganrickert/lkgs-go-local:main-ffmpeg-gpu
+```
+
 ## Advanced running with Docker
 
 To build the image from a checkout instead of pulling it, clone [the repository](https://github.com/LoganRickert/lkgs-go-local) and run the start script:
@@ -47,14 +57,14 @@ cd lkgs-go-local
 ./start-docker.sh
 ```
 
-The script builds an image named `lkgs-local` and runs it in the foreground. Press Ctrl+C to stop it. The library stays in `./data`, which Git ignores. `./start-docker.sh ffmpeg` builds the image with ffmpeg instead. That is the one that can render video.
+The script builds an image named `lkgs-local` and runs it in the foreground. Press Ctrl+C to stop it. The library stays in `./data`, which Git ignores. `./start-docker.sh ffmpeg` builds the image with ffmpeg instead. That is the one that can render video. `./start-docker.sh ffmpeg-gpu` builds `lkgs-local-ffmpeg-gpu` and passes the GPU through. Depth, quilt weaving, and video decode use the GPU. The file sent to the Go is encoded with x264.
 
 ## Show your first photo
 
 1. On **Home**, look for your Go under **Devices**. If it isn't listed, choose **Scan Now**, or enter the Go's IP address and choose **Add Device**.
 2. On **Upload**, drop a photo into the page, paste one, or choose a file. The server estimates depth and turns the photo into a *quilt*: 66 views of the same scene packed into one image. The first photo takes longer because the server downloads the depth model. After that, it reuses the copy in `data/models/`.
 3. Open the photo from **Library**. Drag the preview to frame the shot. Use **Focus** to pick what sits at the surface of the glass, and **Depth** to change how far the foreground and background appear to stretch apart.
-4. Choose **Save** and let the quilt finish rendering. Select your Go and choose **Display Photo**. The screen may go dark briefly while the player loads the file.
+4. Choose **Save** and let the quilt finish rendering. Select your Go and choose **Sync Photo**. The screen may go dark briefly while the player loads the file.
 
 ![Upload. Drop photos, add them to a playlist, or upload a finished quilt.](screenshots/lkgs-uploads.jpg)
 
@@ -68,7 +78,7 @@ Drop an MP4, M4V, MKV, or MOV on **Upload**. Photos in the same drop go first. A
 
 Choose **Save** to render the clip. One video renders at a time. The status line shows the frame and how long is left. A second video waits. **Cancel Render** stops the one that is running or waiting. **Download Video** stays off while that render is running. If a new render is only waiting, download saves the last finished video as an MP4.
 
-Open **Send**, pick the Go, and choose **Display Video**. **Sync Video** sends the file without changing what is playing. **Video Size**, under those buttons, is the finished file. A playlist can mix photos and videos. See the [playlist notes](docs/playlists.md).
+Open **Send**, pick the Go, and choose **Sync Video**. That plays the clip now. **Sync Photo** on a video sends the current frame instead. **Video Size**, under those buttons, is the finished file. A playlist can mix photos and videos. See the [playlist notes](docs/playlists.md).
 
 Video needs the ffmpeg image above. On the photo image, upload tells you that and still accepts the photos in the drop.
 
@@ -133,7 +143,13 @@ Open [localhost:5173](http://localhost:5173). Vite reloads your UI changes and f
 You don't need the depth model to work on the UI or run the tests. Video rendering needs `ffmpeg` and `ffprobe` on `PATH`. `LKGS_FFMPEG` and `LKGS_FFPROBE` can name other binaries. Tests that encode a clip are skipped when ffmpeg is missing. To process new photos outside Docker, install the depth dependencies in the same virtual environment from the repository root:
 
 ```bash
-.venv/bin/pip install -e "server[depth]"
+./scripts/install-depth.sh
+```
+
+That installs the CPU build of PyTorch. On a machine with an NVIDIA GPU and driver 570 or newer, install the CUDA build instead:
+
+```bash
+./scripts/install-depth.sh gpu
 ```
 
 UI pages live in [`client/src/pages`](client/src/pages). On the server, [`routers`](server/app/routers) defines the HTTP endpoints; [`services`](server/app/services) handles depth estimation, quilt rendering, video encoding, and transfers to the Go. If you're changing what appears on the display, start with the notes on [quilt layout](docs/quilts.md) and [playlist playback](docs/playlists.md). For networking changes, see [discovery and commands](docs/protocol.md) and [how the Go downloads a file](docs/getm.md).

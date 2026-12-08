@@ -42,6 +42,7 @@ class AddPhotos(BaseModel):
 class PublishIn(BaseModel):
     device_id: int
     sync: bool = False
+    shuffle: bool = False
 
 
 @router.get("")
@@ -138,6 +139,7 @@ def publish(playlist_id: int, body: PublishIn, session: Session = Depends(requir
         playlist_id=playlist.id,
         device_id=body.device_id,
         force=body.sync,
+        shuffle=body.shuffle,
         message="Queued",
     )
     return {"job_id": job.id}

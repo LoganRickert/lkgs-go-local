@@ -5,6 +5,22 @@ import { useStatus } from "../status";
 
 const PAGE = 30;
 
+function libraryQuery(show: string): { unique: string; kind: string } {
+  if (show === "yes" || show === "no") return { unique: show, kind: "" };
+  if (show === "photo" || show === "video") return { unique: "", kind: show };
+  return { unique: "", kind: "" };
+}
+
+function itemLabel(photo: Photo): string {
+  return photo.media_type === "video" ? "Video" : "Photo";
+}
+
+function emptyLibrary(show: string): string {
+  if (show === "video") return "No Videos";
+  if (show === "photo") return "No Photos";
+  return "Nothing in the Library";
+}
+
 export function LibraryPage() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [total, setTotal] = useState(0);
@@ -13,13 +29,13 @@ export function LibraryPage() {
   const [q, setQ] = useState("");
   const [tag, setTag] = useState("");
   const [sort, setSort] = useState("newest");
-  const [unique, setUnique] = useState("");
+  const [show, setShow] = useState("");
   const generation = useRef(0);
   const setStatus = useStatus();
 
   useEffect(() => {
     const ticket = ++generation.current;
-    const params = new URLSearchParams({ sort, q, tag, unique, limit: String(PAGE), offset: "0" });
+    const params = new URLSearchParams({ sort, q, tag, ...libraryQuery(show), limit: String(PAGE), offset: "0" });
     setLoaded(false);
     api.photoPage(params).then((page) => {
       if (ticket !== generation.current) return;
@@ -31,11 +47,11 @@ export function LibraryPage() {
       setStatus(error.message);
       setLoaded(true);
     });
-  }, [q, tag, sort, unique, setStatus]);
+  }, [q, tag, sort, show, setStatus]);
 
   function loadMore() {
     const ticket = generation.current;
-    const params = new URLSearchParams({ sort, q, tag, unique, limit: String(PAGE), offset: String(photos.length) });
+    const params = new URLSearchParams({ sort, q, tag, ...libraryQuery(show), limit: String(PAGE), offset: String(photos.length) });
     setMore(true);
     api.photoPage(params).then((page) => {
       if (ticket !== generation.current) return;
@@ -72,9 +88,11 @@ export function LibraryPage() {
           </select>
         </label>
         <label>
-          Unique Name
-          <select value={unique} onChange={(event) => setUnique(event.target.value)}>
-            <option value="">All Photos</option>
+          Show
+          <select value={show} onChange={(event) => setShow(event.target.value)}>
+            <option value="">All Library</option>
+            <option value="photo">All Photos</option>
+            <option value="video">All Videos</option>
             <option value="yes">Unique Names</option>
             <option value="no">Shared Slots</option>
           </select>
@@ -86,16 +104,16 @@ export function LibraryPage() {
           <article className="tile" key={photo.id}>
             <Link to={`/editor/${photo.id}`}>
               {photo.thumb_url ? (
-                <img src={photo.thumb_url} alt={photo.title || "Photo"} />
+                <img src={photo.thumb_url} alt={photo.title || itemLabel(photo)} />
               ) : (
                 <div className="tile-fallback">{photo.depth_status === "failed" ? "Depth Failed" : "Waiting"}</div>
               )}
-              <p title={photo.title || "Photo"}>{photo.title || "Photo"}</p>
+              <p title={photo.title || itemLabel(photo)}>{photo.title || itemLabel(photo)}</p>
             </Link>
           </article>
         ))}
       </div>
-      {loaded && photos.length === 0 && <p className="panel muted">No Photos</p>}
+      {loaded && photos.length === 0 && <p className="panel muted">{emptyLibrary(show)}</p>}
       {photos.length < total && (
         <div className="actions center">
           <button type="button" title="Show the next 30 photos." onClick={loadMore} disabled={more} aria-busy={more}>

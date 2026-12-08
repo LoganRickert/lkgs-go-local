@@ -45,10 +45,18 @@ def _ensure_columns(engine) -> None:
         names = {row[1] for row in rows}
         if rows and "solo_photo_id" not in names:
             connection.exec_driver_sql("ALTER TABLE devices ADD COLUMN solo_photo_id INTEGER")
+        if rows and "orientation" not in names:
+            connection.exec_driver_sql(
+                "ALTER TABLE devices ADD COLUMN orientation VARCHAR(16) NOT NULL DEFAULT 'normal'"
+            )
         job_rows = connection.exec_driver_sql("PRAGMA table_info(jobs)").fetchall()
         job_names = {row[1] for row in job_rows}
         if job_rows and "skip_deck" not in job_names:
             connection.exec_driver_sql("ALTER TABLE jobs ADD COLUMN skip_deck BOOLEAN NOT NULL DEFAULT 0")
+        if job_rows and "shuffle" not in job_names:
+            connection.exec_driver_sql("ALTER TABLE jobs ADD COLUMN shuffle BOOLEAN NOT NULL DEFAULT 0")
+        if job_rows and "as_photo" not in job_names:
+            connection.exec_driver_sql("ALTER TABLE jobs ADD COLUMN as_photo BOOLEAN NOT NULL DEFAULT 0")
         layer_rows = connection.exec_driver_sql("PRAGMA table_info(layers)").fetchall()
         layer_names = {row[1] for row in layer_rows}
         if layer_rows and "bold" not in layer_names:
@@ -74,14 +82,30 @@ def _ensure_columns(engine) -> None:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN clip_start FLOAT NOT NULL DEFAULT 0")
         if photo_rows and "clip_end" not in photo_names:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN clip_end FLOAT NOT NULL DEFAULT 0")
+        if photo_rows and "source_duration" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN source_duration FLOAT NOT NULL DEFAULT 0")
         if photo_rows and "video_rotation" not in photo_names:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN video_rotation INTEGER NOT NULL DEFAULT 0")
+        if photo_rows and "view_roll" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN view_roll FLOAT NOT NULL DEFAULT 0")
         if photo_rows and "video_frame" not in photo_names:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN video_frame INTEGER NOT NULL DEFAULT 0")
         if photo_rows and "video_status" not in photo_names:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN video_status VARCHAR(16) NOT NULL DEFAULT ''")
         if photo_rows and "audio_gain_db" not in photo_names:
-            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN audio_gain_db FLOAT NOT NULL DEFAULT -5")
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN audio_gain_db FLOAT NOT NULL DEFAULT -25")
+        if photo_rows and "depth_edge" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN depth_edge VARCHAR(16) NOT NULL DEFAULT ''")
+        if photo_rows and "stereo_pack" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN stereo_pack VARCHAR(8) NOT NULL DEFAULT ''")
+        if photo_rows and "stereo_eye" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN stereo_eye VARCHAR(8) NOT NULL DEFAULT ''")
+        if photo_rows and "depth_source" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN depth_source VARCHAR(8) NOT NULL DEFAULT ''")
+        if photo_rows and "depth_interpolate" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN depth_interpolate BOOLEAN NOT NULL DEFAULT 1")
+        if photo_rows and "depth_stride" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN depth_stride INTEGER NOT NULL DEFAULT 12")
 
 
 def session_scope(factory: sessionmaker[Session]) -> Iterator[Session]:

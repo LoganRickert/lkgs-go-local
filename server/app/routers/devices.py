@@ -32,6 +32,10 @@ class InfoConfirm(BaseModel):
     confirm: bool = False
 
 
+class DevicePatch(BaseModel):
+    orientation: str | None = None
+
+
 @router.get("")
 def list_devices(session: Session = Depends(require_auth)) -> list[dict]:
     devices = session.scalars(select(Device).order_by(Device.online.desc(), Device.last_seen.desc())).all()
@@ -50,6 +54,16 @@ def create_device(body: ManualDevice, session: Session = Depends(require_auth)) 
     if not ip:
         raise HTTPException(status_code=400, detail="IP Address is required")
     device = add_manual(session, ip, body.label)
+    return device_out(session, device)
+
+
+@router.patch("/{device_id}")
+def update_device(device_id: int, body: DevicePatch, session: Session = Depends(require_auth)) -> dict:
+    device = _device(session, device_id)
+    if body.orientation is not None:
+        if body.orientation not in {"normal", "upside_down"}:
+            raise HTTPException(status_code=400, detail="Rotation must be Normal or Upside Down")
+        device.orientation = body.orientation
     return device_out(session, device)
 
 

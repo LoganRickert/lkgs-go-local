@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+import os
 import shutil
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -127,6 +129,7 @@ def publish_playlist(session: Session, settings: Settings, job: Job) -> None:
         )
     )
     cards = []
+    shuffle_keys: list[str] = []
     uploads: list[tuple[str, DeviceFile, str, int | None]] = []
     keep: set[str] = set()
     photo_number = 0
@@ -144,20 +147,26 @@ def publish_playlist(session: Session, settings: Settings, job: Job) -> None:
         basename, photo_number, video_number = _item_basename(photo, photo_number, video_number)
         keep.add(basename)
         record = _lookup_file(session, device.id, basename)
+        digest = _deploy_hash(photo, device.orientation == "upside_down")
         changed = (
             job.force
             or record.uploaded_at is None
             or record.photo_id != photo.id
-            or record.settings_hash != (photo.settings_hash or "")
+            or record.settings_hash != digest
         )
         if changed:
-            _place(settings, photo.quilt_path, basename)
-            uploads.append((basename, record, photo.settings_hash or "", photo.id))
+            _place(settings, photo.quilt_path, basename, upside_down=device.orientation == "upside_down")
+            uploads.append((basename, record, digest, photo.id))
         transition = item.transition or playlist.transition
         blend = item.transition_duration_ms if item.transition_duration_ms is not None else playlist.transition_duration_ms
         duration = _card_duration(photo, item.duration_ms, playlist.duration_ms)
         kind = "AudioVideo" if photo.media_type == "video" else "Graphic"
         cards.append(card(basename, duration, transition, blend, kind))
+        shuffle_keys.append(_deck_group(photo))
+    if job.shuffle and len(cards) > 1:
+        from app.services.shuffle import spotify_order
+
+        cards = spotify_order(cards, shuffle_keys)
     if video_bytes > limit:
         raise RuntimeError(f"Playlist video is {video_bytes} bytes, over the {limit} byte storage limit")
     stubs = [
@@ -223,10 +232,23 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
     photo = session.get(Photo, job.photo_id)
     if device is None or photo is None:
         raise RuntimeError("device or photo is missing")
-    if not photo.quilt_path:
-        raise RuntimeError("save the photo before displaying it")
-    basename = _display_basename(photo)
-    _place(settings, photo.quilt_path, basename)
+    frame = bool(getattr(job, "as_photo", False)) and photo.media_type == "video"
+    if frame:
+        portrait = Path(photo.portrait_path or "")
+        depth = Path(photo.depth_path or "")
+        if photo.depth_status != "done" or not portrait.is_file() or not depth.is_file():
+            raise RuntimeError("wait for the frame before displaying it")
+        from app.services.jobs import render_video_frame
+
+        image_path, sidecar_path = render_video_frame(session, settings, photo)
+        source = str(image_path)
+        basename = _still_basename(sidecar_path)
+    else:
+        if not photo.quilt_path:
+            raise RuntimeError("save the photo before displaying it")
+        source = photo.quilt_path
+        basename = _display_basename(photo)
+    _place(settings, source, basename, upside_down=device.orientation == "upside_down")
     names = [basename]
     stubs = _queue_stubs(session, settings, device, {basename})
     already_showing = device.last_playlist_id is None and device.solo_photo_id == photo.id
@@ -244,10 +266,12 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
     # A video that is already on screen still needs the deck. Replacing the
     # mp4 without it leaves the player on the loading screen, which is what
     # happened when this video was sent a second time.
-    reload_video = photo.media_type == "video"
+    # A pulled frame is a still. The player weaves display_....jpg, so it does
+    # not need the video reload.
+    reload_video = photo.media_type == "video" and not frame
     if not job.skip_deck and (job.force or not already_showing or on_deck is None or reload_video):
-        hold = _card_duration(photo, None, 60000)
-        kind = "AudioVideo" if photo.media_type == "video" else "Graphic"
+        hold = 60000 if frame else _card_duration(photo, None, 60000)
+        kind = "Graphic" if frame or photo.media_type != "video" else "AudioVideo"
         _write_json(settings.publish_dir / DECK_NAME, deck_document([card(basename, hold, kind=kind)]))
         _write_json(settings.publish_dir / TOOLKIT_NAME, toolkit_document())
         names.extend([DECK_NAME, TOOLKIT_NAME])
@@ -279,11 +303,11 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
         _wait_ready(client)
         _stop_if_cancelled(session, job)
     record = _file_row(session, device.id, photo, basename)
-    record.settings_hash = photo.settings_hash
+    record.settings_hash = _deploy_hash(photo, device.orientation == "upside_down", still=frame)
     record.uploaded_at = datetime.now(timezone.utc)
     device.last_playlist_id = None
     device.solo_photo_id = photo.id
-    job.message = "Video is on the device" if photo.media_type == "video" else "Photo is on the device"
+    job.message = "Photo is on the device" if frame or photo.media_type != "video" else "Video is on the device"
     session.commit()
 
 
@@ -298,7 +322,7 @@ def publish_photo(session: Session, settings: Settings, job: Job) -> None:
         raise RuntimeError("render the quilt before syncing")
     suffix = Path(photo.quilt_path).suffix.lower() or ".jpg"
     basename = ensure_basename(session, photo, suffix, _weave_marker(photo))
-    _place(settings, photo.quilt_path, basename)
+    _place(settings, photo.quilt_path, basename, upside_down=device.orientation == "upside_down")
     if photo.sidecar_path:
         _place(settings, photo.sidecar_path, basename + ".json")
     advertise = _advertise(session, settings, device.ip)
@@ -320,7 +344,7 @@ def publish_photo(session: Session, settings: Settings, job: Job) -> None:
         _wait_ready(client)
         _stop_if_cancelled(session, job)
     record = _file_row(session, device.id, photo, basename)
-    record.settings_hash = photo.settings_hash
+    record.settings_hash = _deploy_hash(photo, device.orientation == "upside_down")
     record.uploaded_at = datetime.now(timezone.utc)
     job.message = "Photo synced"
     session.commit()
@@ -332,6 +356,23 @@ def _display_basename(photo: Photo) -> str:
     suffix = Path(photo.quilt_path).suffix.lower() or ".jpg"
     stem = "display_video" if photo.media_type == "video" else "display"
     return f"{apply_quilt_marker(stem, _weave_marker(photo))}{suffix}"
+
+
+def _still_basename(sidecar: Path) -> str:
+    """The pulled frame is a still, so the player weaves it from a display name."""
+
+    return f"{apply_quilt_marker('display', _weave_marker_path(sidecar) or quilt_marker())}.jpg"
+
+
+def _deck_group(photo: Photo) -> str:
+    """Tag that Send Shuffle spaces apart. A photo with no tag stands alone."""
+
+    from app.services.library_store import parse_tags
+
+    tags = parse_tags(photo.tags or "")
+    if tags:
+        return tags[0].casefold()
+    return f"item-{photo.id}"
 
 
 def _item_basename(photo: Photo, photo_number: int, video_number: int) -> tuple[str, int, int]:
@@ -414,12 +455,18 @@ def _weave_marker(photo: Photo) -> str:
 
     path = Path(photo.sidecar_path) if photo.sidecar_path else None
     if path is not None and path.is_file():
-        try:
-            settings = json.loads(path.read_text(encoding="utf-8"))["quilt_settings"]
-            return quilt_marker(int(settings["viewX"]), int(settings["viewY"]), float(settings["aspect"]))
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-            pass
+        found = _weave_marker_path(path)
+        if found:
+            return found
     return quilt_marker()
+
+
+def _weave_marker_path(path: Path) -> str:
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))["quilt_settings"]
+        return quilt_marker(int(settings["viewX"]), int(settings["viewY"]), float(settings["aspect"]))
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return ""
 
 
 def _digest(document: dict) -> str:
@@ -451,15 +498,59 @@ def _file_row(session: Session, device_id: int, photo: Photo, basename: str) -> 
     return row
 
 
-def _place(settings: Settings, source: str, name: str) -> None:
+def _deploy_hash(photo: Photo, upside_down: bool, *, still: bool = False) -> str:
+    """Still files sent upside down are a different upload than the upright quilt."""
+
+    digest = photo.settings_hash or ""
+    if upside_down and (still or photo.media_type != "video"):
+        return f"{digest}:180"
+    return digest
+
+
+def _place(settings: Settings, source: str, name: str, *, upside_down: bool = False) -> None:
     target = settings.publish_dir / name
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, target)
+    if upside_down and Path(name).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+        _turn_half(Path(source), target)
+        return
+    _install(target, lambda temporary: shutil.copyfile(source, temporary))
+
+
+def _turn_half(source: Path, target: Path) -> None:
+    """Turn a still 180 degrees. A video is copied as it was framed."""
+
+    from PIL import Image
+
+    suffix = target.suffix.lower()
+
+    def produce(temporary: Path) -> None:
+        with Image.open(source) as image:
+            turned = image.transpose(Image.Transpose.ROTATE_180)
+            if suffix in {".jpg", ".jpeg"}:
+                if turned.mode not in {"RGB", "L"}:
+                    turned = turned.convert("RGB")
+                turned.save(temporary, format="JPEG", quality=95)
+                return
+            turned.save(temporary, format="PNG" if suffix == ".png" else "WEBP")
+
+    _install(target, produce)
 
 
 def _write_json(path: Path, document: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    text = json.dumps(document, indent=2) + "\n"
+    _install(path, lambda temporary: temporary.write_text(text, encoding="utf-8"))
+
+
+def _install(target: Path, produce) -> None:
+    """Write a sibling, then replace the name. A download already open keeps the old file."""
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.writing")
+    try:
+        produce(temporary)
+        os.replace(temporary, target)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _advertise(session: Session, settings: Settings, peer: str) -> str:

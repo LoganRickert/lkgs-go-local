@@ -11,13 +11,13 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.deps import get_settings, require_auth
-from app.models import Photo
+from app.models import Photo, stereo_values
 from app.serialize import photo_out
 from app.services.hashing import sha256_file
 from app.services.jobs import enqueue
 from app.services.library_store import photo_dir, refresh_hash
 from app.services.settings_store import get_value
-from app.services.video import VIDEO_SUFFIXES, VideoError, clip_bounds, probe_duration, require_ffmpeg
+from app.services.video import VIDEO_SUFFIXES, VideoError, clip_bounds, default_depth_stride, probe_duration, require_ffmpeg
 
 router = APIRouter(prefix="/api/uploads")
 MAX_CHUNK = 16 * 1024 * 1024
@@ -32,6 +32,8 @@ class UploadFinish(BaseModel):
     start: float = 0
     end: float = 0
     rotation: int = 0
+    stereo_pack: str = ""
+    stereo_eye: str = ""
 
 
 def _folder(settings: Settings, upload_id: str) -> Path:
@@ -129,6 +131,10 @@ def complete_upload(
     if rotation not in {0, 90, 180, 270}:
         raise HTTPException(status_code=400, detail="Rotation must be 0, 90, 180, or 270")
     try:
+        layout, order = stereo_values(body.stereo_pack, body.stereo_eye)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
         duration = probe_duration(settings, assembled)
         start, end = clip_bounds(float(body.start), float(body.end), duration)
     except VideoError as exc:
@@ -141,7 +147,11 @@ def complete_upload(
         video_status="pending",
         clip_start=start,
         clip_end=end,
+        source_duration=duration,
         video_rotation=rotation,
+        stereo_pack=layout,
+        stereo_eye=order,
+        depth_stride=default_depth_stride(int(get_value(session, "video_fps"))),
     )
     session.add(photo)
     session.flush()

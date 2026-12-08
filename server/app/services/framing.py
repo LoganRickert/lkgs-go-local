@@ -80,6 +80,52 @@ def frame_placement(
     )
 
 
+def canvas_depth(
+    image: np.ndarray,
+    fit_mode: str,
+    pan_x: float,
+    pan_y: float,
+    zoom: float,
+    roll: float,
+    frame_width: int,
+    frame_height: int,
+) -> np.ndarray:
+    """The height map as the editor canvas shows it.
+
+    A square VR180 eye is the perspective view. Anything else is the same crop
+    and pan the photo uses, so a fisheye circle is the framed picture.
+    """
+
+    from app.services.projection import clamped_roll, paint_perspective, vr180_square
+
+    turned = clamped_roll(roll)
+    height, width = image.shape[:2]
+    if vr180_square(height, width):
+        framed, _origin = paint_perspective(
+            image,
+            fit_mode,
+            pan_x,
+            pan_y,
+            zoom,
+            frame_width,
+            frame_height,
+            0,
+            turned,
+        )
+        return framed
+    placed = paint_frame(
+        image,
+        frame_placement(width, height, fit_mode, pan_x, pan_y, zoom, frame_width, frame_height),
+        frame_width,
+        frame_height,
+    )
+    if abs(turned) < 0.05:
+        return placed
+    center = (frame_width / 2.0, frame_height / 2.0)
+    matrix = cv2.getRotationMatrix2D(center, -turned, 1.0)
+    return cv2.warpAffine(placed, matrix, (frame_width, frame_height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+
+
 def paint_frame(
     image: np.ndarray,
     placement: FramePlacement,

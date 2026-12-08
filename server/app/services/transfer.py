@@ -21,6 +21,41 @@ def _grade_value(raw: dict, name: str, limit: float = 1) -> float:
     return min(max(float(value), -limit), limit)
 
 
+def _depth_stride(session: Session, raw: dict) -> int:
+    """A saved skip stays. A file without one uses half the current frame rate."""
+
+    value = raw.get("depth_stride")
+    if value is None:
+        from app.services.settings_store import get_value
+        from app.services.video import default_depth_stride
+
+        return default_depth_stride(int(get_value(session, "video_fps")))
+    return min(max(int(value), 1), 240)
+
+
+def _depth_edge(raw: dict) -> str:
+    value = raw.get("depth_edge") or ""
+    if value not in {"", "black", "background"}:
+        return ""
+    return value
+
+
+def _stereo_field(raw: dict, name: str, allowed: set[str]) -> str:
+    value = raw.get(name) or ""
+    if value not in allowed:
+        return ""
+    return value
+
+
+def _view_roll(raw: dict) -> float:
+    from app.services.projection import clamped_roll
+
+    try:
+        return clamped_roll(float(raw.get("view_roll") or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def export_playlist(session: Session, playlist: Playlist, include_photos: bool) -> bytes:
     items = []
     packed: list[tuple[Photo, dict]] = []
@@ -50,10 +85,17 @@ def export_playlist(session: Session, playlist: Playlist, include_photos: bool) 
             "tint": photo.tint,
             "hue": photo.hue,
             "depth_scale": photo.depth_scale,
+            "depth_edge": photo.depth_edge or "",
+            "stereo_pack": photo.stereo_pack or "",
+            "stereo_eye": photo.stereo_eye or "",
+            "depth_source": photo.depth_source or "",
+            "depth_interpolate": bool(photo.depth_interpolate) if photo.depth_interpolate is not None else True,
+            "depth_stride": int(photo.depth_stride or 12),
             "unique_on_device": photo.unique_on_device,
             "output_format": photo.output_format,
             "media_type": photo.media_type,
             "audio_gain_db": photo.audio_gain_db,
+            "view_roll": photo.view_roll,
             "layers": [_layer_dict(layer) for layer in photo.layers],
         }
         items.append(entry)
@@ -194,6 +236,13 @@ def _clone_photo(session: Session, settings: Settings, existing: Photo, raw: dic
         tint=_grade_value(raw, "tint"),
         hue=_grade_value(raw, "hue", 180),
         depth_scale=float(raw.get("depth_scale") if raw.get("depth_scale") is not None else existing.depth_scale),
+        depth_edge=_depth_edge(raw),
+        stereo_pack=_stereo_field(raw, "stereo_pack", {"", "lr", "tb"}),
+        stereo_eye=_stereo_field(raw, "stereo_eye", {"", "lr", "rl"}),
+        depth_source=_stereo_field(raw, "depth_source", {"", "raft", "defom"}),
+        depth_interpolate=bool(raw["depth_interpolate"]) if raw.get("depth_interpolate") is not None else True,
+        depth_stride=_depth_stride(session, raw),
+        view_roll=_view_roll(raw),
         unique_on_device=bool(raw.get("unique_on_device")),
         output_format=raw.get("output_format"),
         depth_status=existing.depth_status,
@@ -245,10 +294,17 @@ def _photo_from_zip(
         tint=_grade_value(raw, "tint"),
         hue=_grade_value(raw, "hue", 180),
         depth_scale=float(raw.get("depth_scale") if raw.get("depth_scale") is not None else 4),
+        depth_edge=_depth_edge(raw),
+        stereo_pack=_stereo_field(raw, "stereo_pack", {"", "lr", "tb"}),
+        stereo_eye=_stereo_field(raw, "stereo_eye", {"", "lr", "rl"}),
+        depth_source=_stereo_field(raw, "depth_source", {"", "raft", "defom"}),
+        depth_interpolate=bool(raw["depth_interpolate"]) if raw.get("depth_interpolate") is not None else True,
+        depth_stride=_depth_stride(session, raw),
+        view_roll=_view_roll(raw),
         unique_on_device=bool(raw.get("unique_on_device")),
         output_format=raw.get("output_format"),
         depth_status="done" if raw.get("media_type") == "quilt" else "queued",
-        audio_gain_db=min(max(float(raw.get("audio_gain_db") if raw.get("audio_gain_db") is not None else -5), -60.0), 10.0),
+        audio_gain_db=min(max(float(raw.get("audio_gain_db") if raw.get("audio_gain_db") is not None else -25), -60.0), 10.0),
     )
     session.add(photo)
     session.flush()

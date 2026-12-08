@@ -173,6 +173,19 @@ export function DevicePage() {
             </div>
           )}
         </dl>
+        <div className="fields">
+          <label>
+            Rotation
+            <select
+              value={device.orientation || "normal"}
+              onChange={(event) => setOrientation(event.target.value === "upside_down" ? "upside_down" : "normal")}
+            >
+              <option value="normal">Normal</option>
+              <option value="upside_down">Upside Down</option>
+            </select>
+          </label>
+          <p className="muted">Upside Down turns photos when they are sent. Set a video's rotation in Framing.</p>
+        </div>
       </section>
       <section className="panel" aria-labelledby="device-status" aria-busy={refreshing}>
         <div className="spread">
@@ -288,6 +301,14 @@ export function DevicePage() {
       </dialog>
     </>
   );
+
+  function setOrientation(orientation: "normal" | "upside_down") {
+    if (!device) return;
+    setDevice({ ...device, orientation });
+    api.saveDevice(id, orientation)
+      .then(setDevice)
+      .catch((error: Error) => setStatus(error.message));
+  }
 
   function refresh() {
     setRefreshing(true);

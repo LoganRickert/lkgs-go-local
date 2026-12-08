@@ -79,11 +79,15 @@ def _load(model_name: str, cache_dir: Path):
     return processor, model, device
 
 
-def prepare_rgb(path: str, max_side: int = 960) -> np.ndarray:
+def load_upright_rgb(path: str) -> np.ndarray:
     from app.services.library_store import upright
 
     image = upright(Image.open(path)).convert("RGB")
-    return fit_rgb(np.asarray(image), max_side)
+    return np.asarray(image)
+
+
+def prepare_rgb(path: str, max_side: int = 960) -> np.ndarray:
+    return fit_rgb(load_upright_rgb(path), max_side)
 
 
 def fit_rgb(rgb: np.ndarray, max_side: int = 960) -> np.ndarray:

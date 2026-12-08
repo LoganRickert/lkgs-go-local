@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     disable_worker: bool = False
     ffmpeg: str = "ffmpeg"
     ffprobe: str = "ffprobe"
+    defom_dir: Path | None = None
 
     @property
     def database_path(self) -> Path:

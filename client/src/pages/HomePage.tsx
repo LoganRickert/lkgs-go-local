@@ -118,7 +118,7 @@ export function HomePage() {
     }, 15000);
     const jobsTimer = window.setInterval(() => {
       api.jobs(true).then(setJobs).catch(() => undefined);
-    }, 2000);
+    }, 3000);
     return () => {
       window.clearInterval(timer);
       window.clearInterval(jobsTimer);

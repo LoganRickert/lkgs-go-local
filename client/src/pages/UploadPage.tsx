@@ -19,6 +19,11 @@ export function UploadPage() {
   const [sidecarName, setSidecarName] = useState("");
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [playlistChoice, setPlaylistChoice] = useState("");
+  const [showPlaylist, setShowPlaylist] = useState(false);
+  const [showVr, setShowVr] = useState(false);
+  const [importSbs, setImportSbs] = useState(false);
+  const [stereoPack, setStereoPack] = useState<"lr" | "tb">("lr");
+  const [stereoEye, setStereoEye] = useState<"lr" | "rl">("lr");
   const [pendingName, setPendingName] = useState("");
   const [draftName, setDraftName] = useState("");
   const [clips, setClips] = useState<File[]>([]);
@@ -61,7 +66,8 @@ export function UploadPage() {
     };
     try {
       for (const file of photos) {
-        await step(file.name, () => api.uploadPhoto(file, (loaded) => {
+        const stereo = importSbs ? { pack: stereoPack, eye: stereoEye } : undefined;
+        await step(file.name, () => api.uploadPhoto(file, stereo, (loaded) => {
           const current = Math.min(Math.max(loaded, 0), Math.max(file.size, 1));
           setProgress({
             done: finished,
@@ -75,6 +81,8 @@ export function UploadPage() {
           start: clip.start,
           end: clip.end,
           rotation: clip.rotation,
+          stereo_pack: importSbs ? stereoPack : "",
+          stereo_eye: importSbs ? stereoEye : "",
         }, (loaded, size) => {
           setProgress({
             done: finished,
@@ -119,20 +127,20 @@ export function UploadPage() {
       await uploadAll(photos, []);
       return;
     }
+    pendingPhotos.current = photos;
+    setClips(videos);
     try {
       const state = await api.session();
       if (!state.video_enabled) {
+        setClips([]);
         setError("Video needs ffmpeg. Photos in this drop can still upload.");
         if (photos.length) await uploadAll(photos, []);
-        return;
       }
     } catch (reason) {
+      setClips([]);
       const message = reason instanceof Error ? reason.message : "Upload failed";
       setError(message);
-      return;
     }
-    pendingPhotos.current = photos;
-    setClips(videos);
   }
 
   const sendRef = useRef(send);
@@ -156,32 +164,90 @@ export function UploadPage() {
     <>
       <h1>Upload</h1>
       <div className="page-stack">
-      <section className="panel" aria-labelledby="upload-playlist">
-        <h2 id="upload-playlist" className="with-icon"><ListMusic size={18} strokeWidth={1.75} aria-hidden="true" /> Playlist</h2>
-        <div className="upload-playlist">
-          <label>
-            Add Uploads To
-            <select value={playlistChoice} disabled={busy} onChange={(event) => setPlaylistChoice(event.target.value)}>
-              <option value="">None</option>
-              {pendingName && <option value="new">{pendingName}</option>}
-              {playlists.map((playlist) => (
-                <option key={playlist.id} value={playlist.id}>{playlist.name}</option>
-              ))}
-            </select>
-          </label>
+      <section className="panel" aria-labelledby="upload-options">
+        <h2 id="upload-options">Import</h2>
+        <div className="actions">
           <button
             type="button"
             className="secondary"
+            aria-expanded={showPlaylist}
+            aria-controls="upload-playlist"
             disabled={busy}
-            onClick={() => {
-              setDraftName(pendingName);
-              dialog.current?.showModal();
-            }}
+            onClick={() => setShowPlaylist((open) => !open)}
           >
-            New Playlist
+            <ListMusic size={18} strokeWidth={1.75} aria-hidden="true" />
+            Add to Playlist
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            aria-expanded={showVr}
+            aria-controls="upload-vr"
+            disabled={busy}
+            onClick={() => setShowVr((open) => !open)}
+          >
+            Configure VR
           </button>
         </div>
-        {playlistChoice === "new" && <p className="muted">This playlist is created when the photos upload.</p>}
+        {showPlaylist && (
+          <div id="upload-playlist" className="upload-extra">
+            <div className="upload-playlist">
+              <label>
+                Add Uploads To
+                <select value={playlistChoice} disabled={busy} onChange={(event) => setPlaylistChoice(event.target.value)}>
+                  <option value="">None</option>
+                  {pendingName && <option value="new">{pendingName}</option>}
+                  {playlists.map((playlist) => (
+                    <option key={playlist.id} value={playlist.id}>{playlist.name}</option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy}
+                onClick={() => {
+                  setDraftName(pendingName);
+                  dialog.current?.showModal();
+                }}
+              >
+                New Playlist
+              </button>
+            </div>
+            {playlistChoice === "new" && <p className="muted">This playlist is created when the photos upload.</p>}
+          </div>
+        )}
+        {showVr && (
+          <div id="upload-vr" className="upload-extra">
+            <label className="checks">
+              <input
+                type="checkbox"
+                checked={importSbs}
+                disabled={busy}
+                onChange={(event) => setImportSbs(event.target.checked)}
+              />
+              Import as SBS
+            </label>
+            {importSbs && (
+              <div className="upload-playlist">
+                <label>
+                  Layout
+                  <select value={stereoPack} disabled={busy} onChange={(event) => setStereoPack(event.target.value === "tb" ? "tb" : "lr")}>
+                    <option value="lr">Left Right</option>
+                    <option value="tb">Top Down</option>
+                  </select>
+                </label>
+                <label>
+                  Eye Order
+                  <select value={stereoEye} disabled={busy} onChange={(event) => setStereoEye(event.target.value === "rl" ? "rl" : "lr")}>
+                    <option value="lr">Left Eye, Right Eye</option>
+                    <option value="rl">Right Eye, Left Eye</option>
+                  </select>
+                </label>
+              </div>
+            )}
+          </div>
+        )}
       </section>
       <section
         className={`panel photo-drop${over ? " over" : ""}${busy ? " busy" : ""}`}

@@ -9,10 +9,35 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 from app.models import Job, Photo
-from app.services.jobs import _frame_progress
+from app.services.jobs import _blend_remaining, _frame_progress, _pending_depth_calls
 from app.services.publish import _card_duration, _item_basename
-from app.services.video import ffmpeg_ready
+from app.services.video import ffmpeg_ready, video_codec_args
 from app.config import get_settings
+
+
+def test_default_frame_skip_is_half_the_frame_rate():
+    from app.services.video import default_depth_stride
+
+    assert default_depth_stride(24) == 12
+    assert default_depth_stride(12) == 6
+    assert default_depth_stride(1) == 1
+    assert default_depth_stride(25) == 13
+
+
+def test_depth_samples_bracket_a_frame_and_blend():
+    from app.services.video import blend_depth, depth_span
+
+    assert depth_span(0, 100, 24) == (0, 24)
+    assert depth_span(10, 100, 24) == (0, 24)
+    assert depth_span(24, 100, 24) == (24, 48)
+    assert depth_span(99, 100, 24) == (96, 99)
+    assert depth_span(5, 20, 24) == (0, 19)
+    assert depth_span(3, 10, 1) == (3, 3)
+    start = np.zeros((2, 2), np.float32)
+    end = np.ones((2, 2), np.float32)
+    assert blend_depth(start, end, 0, 0, 4)[0, 0] == 0
+    assert blend_depth(start, end, 4, 0, 4)[0, 0] == 1
+    assert blend_depth(start, end, 2, 0, 4)[0, 0] == pytest.approx(0.5)
 
 
 def test_a_quilt_frame_weaves_to_the_panel():
@@ -22,6 +47,72 @@ def test_a_quilt_frame_weaves_to_the_panel():
     sheet[:, :11] = (255, 0, 0)
     panel = weave_panel(sheet, 11, 6)
     assert panel.shape == (PLAY_H, SCREEN_W, 3)
+
+
+def test_gpu_views_and_weave_match_the_cpu_path(monkeypatch):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    from app.services.lenticular import weave_panel
+    from app.services.quilt import _render_forward_cpu
+    from app.services.quilt_gpu import render_forward_gpu, weave_panel_gpu
+
+    color = np.zeros((4, 20, 3), np.uint8)
+    color[:, :10] = (180, 20, 20)
+    color[:, 10:] = (20, 160, 40)
+    disparity = np.zeros((4, 20), np.float32)
+    disparity[:, :10] = 6
+    for edge, jump in (("", 0.0), ("black", 5.0), ("background", 5.0)):
+        cpu = _render_forward_cpu(color, disparity, 3, edge, jump)
+        gpu = render_forward_gpu(color, disparity, 3, edge, jump)
+        for left, right in zip(cpu, gpu, strict=True):
+            assert np.array_equal(left, right)
+    rng = np.random.default_rng(0)
+    wide = rng.integers(0, 255, (24, 36, 3), dtype=np.uint8)
+    depth = rng.random((24, 36), dtype=np.float32) * 12
+    cpu = _render_forward_cpu(wide, depth, 5, "black", 4)
+    gpu = render_forward_gpu(wide, depth, 5, "black", 4)
+    for left, right in zip(cpu, gpu, strict=True):
+        assert np.array_equal(left, right)
+    sheet = rng.integers(0, 255, (36, 66, 3), dtype=np.uint8)
+    monkeypatch.setenv("LKGS_GPU", "0")
+    cpu_panel = weave_panel(sheet)
+    monkeypatch.setenv("LKGS_GPU", "1")
+    gpu_panel = weave_panel_gpu(sheet, 11, 6)
+    assert int(np.abs(cpu_panel.astype(np.int16) - gpu_panel.astype(np.int16)).max()) <= 1
+
+
+def test_turning_the_gpu_off_keeps_views_on_the_cpu(monkeypatch):
+    monkeypatch.setenv("LKGS_GPU", "0")
+    import app.services.quilt_gpu as quilt_gpu
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("GPU view build ran")
+
+    monkeypatch.setattr(quilt_gpu, "render_forward_gpu", refuse)
+    from app.services.quilt import render_forward
+
+    color = np.zeros((4, 8, 3), np.uint8)
+    disparity = np.linspace(0, 3, 8, dtype=np.float32)[None, :].repeat(4, axis=0)
+    assert render_forward(color, disparity, 3)[1].shape == color.shape
+
+
+def test_device_video_is_x264_with_a_keyframe_every_second(monkeypatch):
+    monkeypatch.setenv("LKGS_GPU", "1")
+    args = video_codec_args(get_settings(), 23, 1440, 2304, 12)
+    assert "h264_nvenc" not in args
+    assert args[args.index("-c:v") + 1] == "libx264"
+    assert args[args.index("-crf") + 1] == "23"
+    assert args[args.index("-bf") + 1] == "0"
+    assert args[args.index("-g") + 1] == "12"
+    assert args[args.index("-keyint_min") + 1] == "12"
+
+
+def test_a_tiny_frame_stays_on_x264(monkeypatch):
+    monkeypatch.setenv("LKGS_GPU", "1")
+    args = video_codec_args(get_settings(), 23, 64, 64, 24)
+    assert args[1] == "libx264"
+    assert args[args.index("-g") + 1] == "24"
 
 
 def test_video_settings_default_to_2k_and_accept_4k():
@@ -74,6 +165,12 @@ def test_playlist_names_count_photos_and_videos_apart():
     # 22 frames in 22 seconds, 231 still to go, is about 3 min 51 sec.
     assert _frame_progress(22, 253, 0.0, 22, 22.0) == "Frame 22 of 253, 3 min 51 sec left"
     assert _frame_progress(253, 253, 0.0, 253, 10.0) == "Frame 253 of 253"
+    # Two height maps are done. The frames between them no longer count as height maps.
+    assert _pending_depth_calls(4, 746, 140, {0, 140}) == 5
+    assert _blend_remaining(0, 0.0, 3, 0.6, 5, 742) is None
+    blended = _blend_remaining(2, 20.0, 3, 0.6, 5, 742)
+    assert blended == pytest.approx(198.4)
+    assert _frame_progress(4, 746, 0.0, 4, 21.0, blended) == "Frame 4 of 746, 3 min 18 sec left"
 
 
 def test_a_video_over_the_storage_setting_is_refused():
@@ -127,7 +224,8 @@ def test_a_short_video_becomes_a_quilt_mp4(monkeypatch):
     assert finished.status_code == 200, finished.text
     photo = finished.json()
     assert photo["media_type"] == "video"
-    assert photo["audio_gain_db"] == -5
+    assert photo["audio_gain_db"] == -25
+    assert photo["depth_stride"] == 2
     assert photo["depth_status"] == "queued"
 
     from app.models import Job
@@ -156,6 +254,8 @@ def test_a_short_video_becomes_a_quilt_mp4(monkeypatch):
                 session.refresh(video_job)
         else:
             raise AssertionError("video render did not finish")
+        video_job.status = "done"
+        session.commit()
     finally:
         session.close()
     done = client.get(f"/api/photos/{photo['id']}")
@@ -187,3 +287,29 @@ def test_a_short_video_becomes_a_quilt_mp4(monkeypatch):
     )
     assert audio.returncode == 0
     assert "audio" in audio.stdout
+    before = quilt_path.stat().st_mtime
+    louder = client.post(f"/api/photos/{photo['id']}/audio", json={"audio_gain_db": 6})
+    assert louder.status_code == 200, louder.text
+    assert louder.json()["audio_gain_db"] == 6
+    assert quilt_path.is_file()
+    assert quilt_path.stat().st_mtime >= before
+    again = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+            str(quilt_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert again.returncode == 0
+    assert "video" in again.stdout
+    assert "audio" in again.stdout
+    missing = client.post("/api/photos/999999/audio", json={"audio_gain_db": 0})
+    assert missing.status_code == 404

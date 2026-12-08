@@ -171,28 +171,6 @@ def orient_upload(raw: bytes, suffix: str) -> tuple[bytes, str]:
     return _encoded(_flatten(turned), "JPEG")
 
 
-def bake_source_orientation(photo: Photo) -> bool:
-    """Rewrite a stored photo whose orientation tag was never applied."""
-
-    if photo.media_type != "photo":
-        return False
-    path = Path(photo.source_path or "")
-    if not path.is_file():
-        return False
-    try:
-        image = Image.open(path)
-    except OSError:
-        return False
-    if pending_orientation(image) not in _TRANSPOSE:
-        image.close()
-        return False
-    image.load()
-    turned = upright(image)
-    image.close()
-    _replace_image(path, turned if path.suffix.lower() == ".png" else _flatten(turned))
-    return True
-
-
 def turn_source(photo: Photo, direction: str) -> None:
     """Turn the stored photo 90 degrees. cw is clockwise."""
 

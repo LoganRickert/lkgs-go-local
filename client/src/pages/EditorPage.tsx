@@ -1,11 +1,13 @@
 import { Box, Download, Image as ImageIcon, Loader2, Maximize, Monitor, MoveHorizontal, RotateCcw, RotateCw, Save } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, type Layer, type Photo, type Playlist } from "../api";
 import type { Grade } from "../grade";
+import { isVr180 } from "../project";
 import { DepthView } from "../components/DepthView";
 import { GoCanvas } from "../components/GoCanvas";
 import { LayerCard } from "../components/LayerCard";
+import { SecondsInput, WholeNumberInput } from "../components/SecondsInput";
 import { useStatus } from "../status";
 
 const RENDER_KINDS = new Set(["depth", "quilt", "video"]);
@@ -23,6 +25,11 @@ function videoWaitText(
   if (frame) return `Waiting. ${frame}`;
   if (line) return `Waiting, ${line}`;
   return "Waiting to Render";
+}
+
+function defaultFrameSkip(fps: number): number {
+  const rate = Math.min(60, Math.max(1, Math.round(fps)));
+  return Math.min(240, Math.max(1, Math.round(rate / 2)));
 }
 
 function fileSize(bytes: number): string {
@@ -59,6 +66,7 @@ export function EditorPage() {
   const navigate = useNavigate();
   const id = Number(params.id);
   const deleteDialog = useRef<HTMLDialogElement>(null);
+  const playlistDialog = useRef<HTMLDialogElement>(null);
   const [photo, setPhoto] = useState<Photo | null>(null);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [devices, setDevices] = useState<{ id: number; label: string }[]>([]);
@@ -69,10 +77,16 @@ export function EditorPage() {
   const [showFocus, setShowFocus] = useState(true);
   const [activeLayer, setActiveLayer] = useState<number | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"" | "save" | "display" | "sync" | "rotate">("");
+  const [busy, setBusy] = useState<"" | "save" | "display" | "rotate" | "audio" | "depth">("");
   const [syncDisplay, setSyncDisplay] = useState(false);
+  const [showVr, setShowVr] = useState(false);
+  const [playlistQuery, setPlaylistQuery] = useState("");
+  const [playlistDraft, setPlaylistDraft] = useState<number[]>([]);
+  const [playlistSaving, setPlaylistSaving] = useState(false);
+  const [playlistError, setPlaylistError] = useState("");
   const [sendOpen, setSendOpen] = useState(false);
   const [videoBytes, setVideoBytes] = useState<number | null>(null);
+  const [videoFps, setVideoFps] = useState<number | null>(null);
   const [phase, setPhase] = useState("");
   const [renderMessage, setRenderMessage] = useState("");
   const [renderJobId, setRenderJobId] = useState<number | null>(null);
@@ -112,6 +126,7 @@ export function EditorPage() {
 
   useEffect(() => {
     api.photo(id).then(setPhoto).catch((err: Error) => setError(err.message));
+    api.settings().then((settings) => setVideoFps(settings.video_fps)).catch(() => undefined);
     api.playlists().then(setPlaylists).catch(() => undefined);
     api.devices().then((rows) => {
       setDevices(rows);
@@ -163,12 +178,12 @@ export function EditorPage() {
       }).catch(() => undefined);
     };
     poll();
-    const timer = window.setInterval(poll, 700);
+    const timer = window.setInterval(poll, 3000);
     return () => {
       cancel = true;
       window.clearInterval(timer);
     };
-  }, [photo?.media_type, photo?.video_status, id]);
+  }, [id, photo?.id, photo?.media_type, photo?.video_status]);
 
   useEffect(() => {
     if (!photo?.portrait_url) return;
@@ -185,6 +200,29 @@ export function EditorPage() {
       cancel = true;
     };
   }, [photo?.portrait_url, photo?.depth_url]);
+
+  useEffect(() => {
+    if (photo?.media_type !== "video" || (photo.source_duration ?? 0) > 0) return;
+    let cancel = false;
+    let timer = 0;
+    const load = (attempt: number) => {
+      api.photo(id).then((fresh) => {
+        if (cancel) return;
+        if (fresh.source_duration > 0) {
+          setPhoto((current) => (current && current.id === id ? { ...current, source_duration: fresh.source_duration } : current));
+          return;
+        }
+        if (attempt < 4) timer = window.setTimeout(() => load(attempt + 1), 1000);
+      }).catch(() => {
+        if (!cancel && attempt < 4) timer = window.setTimeout(() => load(attempt + 1), 1000);
+      });
+    };
+    load(0);
+    return () => {
+      cancel = true;
+      window.clearTimeout(timer);
+    };
+  }, [id, photo?.media_type, photo?.source_duration]);
 
   const depthMax = 200;
   const uploadedQuilt = photo?.media_type === "quilt";
@@ -203,6 +241,33 @@ export function EditorPage() {
 
   function update(patch: Partial<Photo>) {
     setPhoto({ ...photo!, ...patch });
+  }
+
+  function openPlaylists() {
+    setPlaylistQuery("");
+    setPlaylistDraft([...(photo?.playlist_ids ?? [])]);
+    setPlaylistError("");
+    playlistDialog.current?.showModal();
+  }
+
+  async function savePlaylists(event: FormEvent) {
+    event.preventDefault();
+    if (!photo || playlistSaving) return;
+    setPlaylistSaving(true);
+    setPlaylistError("");
+    saving.current = true;
+    try {
+      const saved = await api.savePhoto(id, { playlist_ids: playlistDraft });
+      setPhoto((current) => (current ? { ...current, playlist_ids: saved.playlist_ids } : saved));
+      playlistDialog.current?.close();
+      setStatus("Playlists saved");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Playlists could not be saved";
+      setPlaylistError(message);
+    } finally {
+      saving.current = false;
+      setPlaylistSaving(false);
+    }
   }
 
   async function waitForJob(jobId: number, timeoutMs: number) {
@@ -225,7 +290,7 @@ export function EditorPage() {
       }
       if (job.status === "done") return "done";
       if (job.status === "failed" || job.error) throw new Error(job.error || "The job failed");
-      await new Promise((resolve) => window.setTimeout(resolve, 700));
+      await new Promise((resolve) => window.setTimeout(resolve, 3000));
     }
     throw new Error("The job is still running");
   }
@@ -293,6 +358,26 @@ export function EditorPage() {
     return "done";
   }
 
+  async function onApplyAudio() {
+    if (!photo) return;
+    setBusy("audio");
+    setError("");
+    setPhase("Applying Audio");
+    setStatus("Applying Audio");
+    try {
+      const saved = await api.applyAudio(id, photo.audio_gain_db ?? -25);
+      setPhoto(saved);
+      setStatus("Audio Applied");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Audio failed";
+      setError(message);
+      setStatus(message);
+    } finally {
+      setBusy("");
+      setPhase("");
+    }
+  }
+
   async function onSave() {
     setBusy("save");
     saving.current = true;
@@ -336,18 +421,101 @@ export function EditorPage() {
         setError("Save the photo before sending it");
         return;
       }
-      setPhase("Displaying");
-      setStatus("Displaying");
+      setPhase("Syncing");
+      setStatus("Syncing");
       const job = await api.displayPhoto(id, deviceId, syncDisplay);
       activeJob.current = job.job_id;
       const outcome = await waitForJob(job.job_id, 360000);
-      setStatus(outcome === "cancelled" ? "Cancelled" : "Photo is on the device");
+      const shown = photo?.media_type === "video" ? "Video is on the device" : "Photo is on the device";
+      setStatus(outcome === "cancelled" ? "Cancelled" : shown);
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Display failed";
+      const message = err instanceof Error ? err.message : "Sync failed";
       setError(message);
       setStatus(message);
     } finally {
       activeJob.current = null;
+      setBusy("");
+      setPhase("");
+    }
+  }
+
+  async function onDisplayFrame() {
+    setBusy("display");
+    setError("");
+    cancelRequested.current = false;
+    activeJob.current = null;
+    try {
+      if (!photo || photo.depth_status !== "done") {
+        setError("Wait for the frame before sending it");
+        setStatus("Wait for the frame before sending it");
+        return;
+      }
+      if (body) {
+        setPhase("Saving");
+        setStatus("Saving");
+        const saved = await api.savePhoto(id, body);
+        setPhoto(saved);
+        if (saved.depth_status !== "done") {
+          setError("Wait for the frame before sending it");
+          setStatus("Wait for the frame before sending it");
+          return;
+        }
+      }
+      setPhase("Syncing");
+      setStatus("Syncing");
+      const job = await api.displayPhoto(id, deviceId, syncDisplay, true);
+      activeJob.current = job.job_id;
+      const outcome = await waitForJob(job.job_id, 360000);
+      setStatus(outcome === "cancelled" ? "Cancelled" : "Photo is on the device");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Sync failed";
+      setError(message);
+      setStatus(message);
+    } finally {
+      activeJob.current = null;
+      setBusy("");
+      setPhase("");
+    }
+  }
+
+  async function onStereo(pack: "" | "lr" | "tb", eye: "" | "lr" | "rl") {
+    if (!photo) return;
+    const next = {
+      ...photo,
+      stereo_pack: pack,
+      stereo_eye: eye,
+      depth_source: pack === "" && (photo.depth_source === "raft" || photo.depth_source === "defom") ? "" : photo.depth_source,
+    } as Photo;
+    setPhoto(next);
+    setError("");
+    setStatus(pack ? "Saving Side by Side" : "Clearing Side by Side");
+    try {
+      const saved = await api.savePhoto(id, payload(next));
+      if (!saving.current) setPhoto(saved);
+      setStatus(pack ? "Marked as Side by Side" : "Cleared Side by Side");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Save failed";
+      setError(message);
+      setStatus(message);
+    }
+  }
+
+  async function onRecalculateDepth() {
+    setBusy("depth");
+    saving.current = true;
+    setError("");
+    setPhase("Recalculating Height Map");
+    setStatus("Recalculating Height Map");
+    try {
+      if (body) await api.savePhoto(id, body);
+      await api.retry(id);
+      setPhoto(await api.photo(id));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Height map failed";
+      setError(message);
+      setStatus(message);
+    } finally {
+      saving.current = false;
       setBusy("");
       setPhase("");
     }
@@ -376,33 +544,6 @@ export function EditorPage() {
     }
   }
 
-  async function onSync() {
-    setBusy("sync");
-    setError("");
-    cancelRequested.current = false;
-    activeJob.current = null;
-    try {
-      if (!photo?.has_quilt) {
-        setError("Save the photo before sending it");
-        return;
-      }
-      setPhase("Syncing");
-      setStatus("Syncing");
-      const job = await api.syncPhoto(id, deviceId);
-      activeJob.current = job.job_id;
-      const outcome = await waitForJob(job.job_id, 360000);
-      setStatus(outcome === "cancelled" ? "Cancelled" : "Photo synced");
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Sync failed";
-      setError(message);
-      setStatus(message);
-    } finally {
-      activeJob.current = null;
-      setBusy("");
-      setPhase("");
-    }
-  }
-
   return (
     <>
       <div className="editor">
@@ -426,6 +567,10 @@ export function EditorPage() {
                 focus={photo.focus}
                 showFocus={showFocus}
                 depthScale={photo.depth_scale}
+                depthEdge={photo.depth_edge || ""}
+                stereoPack={photo.stereo_pack || ""}
+                stereoEye={photo.stereo_eye || ""}
+                viewRoll={photo.view_roll ?? 0}
                 grade={photoGrade(photo)}
                 layers={photo.layers}
               />
@@ -440,6 +585,9 @@ export function EditorPage() {
                 focus={photo.focus}
                 showFocus={showFocus}
                 grade={photoGrade(photo)}
+                stereoPack={photo.stereo_pack || ""}
+                stereoEye={photo.stereo_eye || ""}
+                viewRoll={photo.view_roll ?? 0}
                 layers={photo.layers}
                 activeLayer={activeLayer}
                 onLayerChange={updateLayer}
@@ -528,11 +676,20 @@ export function EditorPage() {
                     </select>
                   </label>
                   <div className="actions">
-                    <button type="button" className="secondary" title={photo.media_type === "video" ? "Send this video's file to the device. This does not change what is playing." : "Send this photo's file to the device. This does not change what is playing."} onClick={onSync} disabled={busy !== ""} aria-busy={busy === "sync"}>
+                    {photo.media_type === "video" && (
+                      <button
+                        type="button"
+                        className="secondary"
+                        title="Sync this frame to the device now."
+                        onClick={() => void onDisplayFrame()}
+                        disabled={busy !== "" || photo.depth_status !== "done"}
+                        aria-busy={busy === "display"}
+                      >
+                        Sync Photo
+                      </button>
+                    )}
+                    <button type="button" title={photo.media_type === "video" ? "Sync this video to the device now." : "Sync this photo to the device now."} onClick={onDisplay} disabled={busy !== ""} aria-busy={busy === "display"}>
                       {photo.media_type === "video" ? "Sync Video" : "Sync Photo"}
-                    </button>
-                    <button type="button" title={photo.media_type === "video" ? "Show this video on the device now." : "Show this photo on the device now."} onClick={onDisplay} disabled={busy !== ""} aria-busy={busy === "display"}>
-                      {photo.media_type === "video" ? "Display Video" : "Display Photo"}
                     </button>
                     <label className="checks">
                       <input
@@ -553,13 +710,13 @@ export function EditorPage() {
                   )}
                 </div>
               )}
-              {(busy === "save" || busy === "display" || busy === "sync" || busy === "rotate") && phase && (
+              {(busy === "save" || busy === "display" || busy === "rotate" || busy === "depth") && phase && (
                 <div className="working-row">
                   <p className="notice working" role="status">
                     <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />
                     {phase}
                   </p>
-                  {(busy === "display" || busy === "sync") && (
+                  {busy === "display" && (
                     <button type="button" className="secondary" title="Stop this send." onClick={onCancel}>
                       Cancel
                     </button>
@@ -603,43 +760,69 @@ export function EditorPage() {
             <h2 id="framing-heading">Framing</h2>
             <div className="fields">
               <div className="actions">
-                <button
-                  type="button"
-                  className="secondary"
-                  title="Turn the photo left. Depth runs again."
-                  onClick={() => onRotate("ccw")}
-                  disabled={busy !== ""}
-                  aria-busy={busy === "rotate"}
-                >
-                  <RotateCcw size={18} strokeWidth={1.75} aria-hidden="true" />
-                  Rotate Left
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  title="Turn the photo right. Depth runs again."
-                  onClick={() => onRotate("cw")}
-                  disabled={busy !== ""}
-                  aria-busy={busy === "rotate"}
-                >
-                  <RotateCw size={18} strokeWidth={1.75} aria-hidden="true" />
-                  Rotate Right
-                </button>
+                {(image ? isVr180(image.naturalWidth, image.naturalHeight, photo.stereo_pack) : isVr180(photo.image_width, photo.image_height, photo.stereo_pack)) ? (
+                  <button
+                    type="button"
+                    className="secondary"
+                    title="Run the height map again for this frame."
+                    onClick={onRecalculateDepth}
+                    disabled={busy !== "" || (photo.depth_status !== "done" && photo.depth_status !== "failed")}
+                    aria-busy={busy === "depth"}
+                  >
+                    Recalculate Height Map
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="secondary"
+                      title="Turn the photo left. Depth runs again."
+                      onClick={() => onRotate("ccw")}
+                      disabled={busy !== ""}
+                      aria-busy={busy === "rotate"}
+                    >
+                      <RotateCcw size={18} strokeWidth={1.75} aria-hidden="true" />
+                      Rotate Left
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary"
+                      title="Turn the photo right. Depth runs again."
+                      onClick={() => onRotate("cw")}
+                      disabled={busy !== ""}
+                      aria-busy={busy === "rotate"}
+                    >
+                      <RotateCw size={18} strokeWidth={1.75} aria-hidden="true" />
+                      Rotate Right
+                    </button>
+                  </>
+                )}
               </div>
               {photo.media_type === "video" && (
                 <>
                   <label>
                     Start (seconds)
-                    <input type="number" min={0} step={0.1} value={photo.clip_start} onChange={(event) => update({ clip_start: Number(event.target.value) })} />
+                    <SecondsInput
+                      value={photo.clip_start}
+                      max={(photo.source_duration ?? 0) > 0 ? photo.source_duration : undefined}
+                      onChange={(clip_start) => update({ clip_start })}
+                    />
                   </label>
                   <label>
                     End (seconds)
-                    <input type="number" min={0} step={0.1} value={photo.clip_end} onChange={(event) => update({ clip_end: Number(event.target.value) })} />
+                    <SecondsInput
+                      value={photo.clip_end}
+                      max={(photo.source_duration ?? 0) > 0 ? photo.source_duration : undefined}
+                      onChange={(clip_end) => update({ clip_end })}
+                    />
                   </label>
-                  <p className="muted">Rotation {photo.video_rotation}°.</p>
                   {photo.video_status === "failed" && <p className="notice bad">Video Failed</p>}
                 </>
               )}
+              {(photo.stereo_pack === "lr" || photo.stereo_pack === "tb") &&
+                !(image && isVr180(image.naturalWidth, image.naturalHeight, photo.stereo_pack)) && (
+                  <p className="muted">The frame shows the left eye. That eye is square for a side by side pair.</p>
+                )}
               <label>
                 <span className="label-row"><span>Size</span><span className="muted">{Math.max(photo.zoom, 1).toFixed(2)}</span></span>
                 <input type="range" min={1} max={4} step={0.05} value={Math.max(photo.zoom, 1)} onChange={(event) => update({ zoom: Number(event.target.value) })} />
@@ -656,6 +839,12 @@ export function EditorPage() {
                 <span className="label-row"><span>Depth</span><span className="muted">{Math.min(photo.depth_scale, depthMax).toFixed(1)}</span></span>
                 <input type="range" min={0} max={depthMax} step={0.1} value={Math.min(photo.depth_scale, depthMax)} onChange={(event) => update({ depth_scale: Number(event.target.value) })} />
               </label>
+              {(photo.stereo_pack === "lr" || photo.stereo_pack === "tb") && (
+                <label>
+                  <span className="label-row"><span>Rotation</span><span className="muted">{Math.round(photo.view_roll ?? 0)}°</span></span>
+                  <input type="range" min={-45} max={45} step={1} value={Math.min(45, Math.max(-45, photo.view_roll ?? 0))} onChange={(event) => update({ view_roll: Number(event.target.value) })} />
+                </label>
+              )}
             </div>
           </section>}
           <section className="panel" aria-labelledby="details-heading">
@@ -678,40 +867,187 @@ export function EditorPage() {
                 Unique Name on Device
               </label>
               {photo.unique_on_device && <p className="muted">Unique files stay on the Go. The device cannot delete them.</p>}
-              <fieldset>
-                <legend>Playlists</legend>
-                {playlists.map((playlist) => (
-                  <label className="checks" key={playlist.id}>
-                    <input
-                      type="checkbox"
-                      checked={photo.playlist_ids.includes(playlist.id)}
-                      onChange={(event) => {
-                        const next = event.target.checked
-                          ? [...photo.playlist_ids, playlist.id]
-                          : photo.playlist_ids.filter((item) => item !== playlist.id);
-                        update({ playlist_ids: next });
-                      }}
-                    />
-                    {playlist.name}
+              <label className="checks">
+                <input
+                  type="checkbox"
+                  checked={photo.depth_edge === "black" || photo.depth_edge === "background"}
+                  onChange={(event) => update({ depth_edge: event.target.checked ? "black" : "" })}
+                />
+                Discontinuous 3D Model
+              </label>
+              {(photo.depth_edge === "black" || photo.depth_edge === "background") && (
+                <>
+                  <label>
+                    Gap
+                    <select
+                      value={photo.depth_edge}
+                      onChange={(event) => update({ depth_edge: event.target.value === "background" ? "background" : "black" })}
+                    >
+                      <option value="black">Black</option>
+                      <option value="background">Background</option>
+                    </select>
                   </label>
-                ))}
-              </fieldset>
-              {photo.media_type === "video" && (
-                <label>
-                  <span className="label-row">
-                    <span>Volume</span>
-                    <span className="muted">{Math.round(photo.audio_gain_db ?? -5)} dB</span>
-                  </span>
-                  <input
-                    type="range"
-                    min={-60}
-                    max={10}
-                    step={1}
-                    value={Math.min(Math.max(Math.round(photo.audio_gain_db ?? -5), -60), 10)}
-                    onChange={(event) => update({ audio_gain_db: Number(event.target.value) })}
-                  />
-                </label>
+                  <p className="muted">Black leaves the side of a depth drop empty. Background stretches the farther color forward.</p>
+                </>
               )}
+              {(photo.media_type === "video" || photo.stereo_pack === "lr" || photo.stereo_pack === "tb") && (
+                <>
+                  <label>
+                    Depth Method
+                    <select
+                      value={
+                        (photo.stereo_pack === "lr" || photo.stereo_pack === "tb") &&
+                        (photo.depth_source === "raft" || photo.depth_source === "defom")
+                          ? photo.depth_source
+                          : ""
+                      }
+                      onChange={(event) => update({ depth_source: event.target.value === "raft" || event.target.value === "defom" ? event.target.value : "" })}
+                    >
+                      <option value="">Depth Anything</option>
+                      {(photo.stereo_pack === "lr" || photo.stereo_pack === "tb") && <option value="raft">RAFT</option>}
+                      {(photo.stereo_pack === "lr" || photo.stereo_pack === "tb") && <option value="defom">DEFOM</option>}
+                    </select>
+                  </label>
+                  {photo.media_type === "video" && (
+                    <>
+                      <label className="checks">
+                        <input
+                          type="checkbox"
+                          checked={photo.depth_interpolate !== false}
+                          onChange={(event) => update({ depth_interpolate: event.target.checked })}
+                        />
+                        Depth Interpolation
+                      </label>
+                      {photo.depth_interpolate !== false && (
+                        <label>
+                          Frame Skip
+                          <WholeNumberInput
+                            value={Math.min(240, Math.max(1, Math.round(photo.depth_stride ?? defaultFrameSkip(videoFps ?? 24))))}
+                            min={1}
+                            max={240}
+                            onChange={(depth_stride) => update({ depth_stride })}
+                          />
+                          <span className="muted">
+                            {videoFps == null
+                              ? "Frames between height maps."
+                              : `Frames between height maps. The default is ${defaultFrameSkip(videoFps)} at ${videoFps} fps.`}
+                          </span>
+                        </label>
+                      )}
+                    </>
+                  )}
+                  {photo.depth_url ? (
+                    <a
+                      className="button secondary"
+                      href={`/api/photos/${id}/height`}
+                      title={photo.media_type === "video" ? "Download the height map of the first frame." : "Download the height map."}
+                    >
+                      <Download size={18} strokeWidth={1.75} aria-hidden="true" />
+                      Download Height Map
+                    </a>
+                  ) : (
+                    <button type="button" className="secondary" disabled title="The height map is not ready.">
+                      <Download size={18} strokeWidth={1.75} aria-hidden="true" />
+                      Download Height Map
+                    </button>
+                  )}
+                </>
+              )}
+              {photo.media_type === "video" && (
+                <>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={!photo.has_quilt || photo.video_status === "rendering" || busy !== ""}
+                    title="Rewrite the soundtrack on the saved video. The picture stays as it is."
+                    onClick={() => void onApplyAudio()}
+                  >
+                    {busy === "audio" ? "Applying Audio" : "Apply Audio to Existing File"}
+                  </button>
+                  <label>
+                    <span className="label-row">
+                      <span>Volume</span>
+                      <span className="muted">{Math.round(photo.audio_gain_db ?? -25)} dB</span>
+                    </span>
+                    <input
+                      type="range"
+                      min={-60}
+                      max={10}
+                      step={1}
+                      value={Math.min(Math.max(Math.round(photo.audio_gain_db ?? -25), -60), 10)}
+                      onChange={(event) => update({ audio_gain_db: Number(event.target.value) })}
+                    />
+                  </label>
+                </>
+              )}
+              {photo.media_type !== "quilt" && (
+                <>
+                  <button
+                    type="button"
+                    className="secondary"
+                    title="Mark this as side by side."
+                    aria-expanded={showVr}
+                    aria-controls="editor-vr"
+                    onClick={() => setShowVr((open) => !open)}
+                  >
+                    Configure VR
+                  </button>
+                  {showVr && (
+                    <div id="editor-vr" className="upload-extra">
+                      <label className="checks">
+                        <input
+                          type="checkbox"
+                          checked={photo.stereo_pack === "lr" || photo.stereo_pack === "tb"}
+                          disabled={busy !== ""}
+                          onChange={(event) => {
+                            if (event.target.checked) {
+                              void onStereo(photo.stereo_pack === "tb" ? "tb" : "lr", photo.stereo_eye === "rl" ? "rl" : "lr");
+                              return;
+                            }
+                            void onStereo("", "");
+                          }}
+                        />
+                        Side by Side
+                      </label>
+                      {(photo.stereo_pack === "lr" || photo.stereo_pack === "tb") && (
+                        <div className="upload-playlist">
+                          <label>
+                            Layout
+                            <select
+                              value={photo.stereo_pack}
+                              disabled={busy !== ""}
+                              onChange={(event) => void onStereo(event.target.value === "tb" ? "tb" : "lr", photo.stereo_eye === "rl" ? "rl" : "lr")}
+                            >
+                              <option value="lr">Left Right</option>
+                              <option value="tb">Top Down</option>
+                            </select>
+                          </label>
+                          <label>
+                            Eye Order
+                            <select
+                              value={photo.stereo_eye === "rl" ? "rl" : "lr"}
+                              disabled={busy !== ""}
+                              onChange={(event) => void onStereo(photo.stereo_pack === "tb" ? "tb" : "lr", event.target.value === "rl" ? "rl" : "lr")}
+                            >
+                              <option value="lr">Left Eye, Right Eye</option>
+                              <option value="rl">Right Eye, Left Eye</option>
+                            </select>
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+              <button
+                type="button"
+                className="secondary"
+                title="Choose which playlists include this item."
+                onClick={openPlaylists}
+                disabled={busy !== ""}
+              >
+                Add to Playlists
+              </button>
             </div>
           </section>
           {!uploadedQuilt && <section className="panel" aria-labelledby="adjustments-heading">
@@ -783,6 +1119,57 @@ export function EditorPage() {
           Delete Photo
         </button>
       </div>
+      <dialog className="dialog" ref={playlistDialog} aria-labelledby="edit-playlists">
+        <form onSubmit={(event) => void savePlaylists(event)}>
+          <h2 id="edit-playlists">Add to Playlists</h2>
+          <label>
+            Find a Playlist
+            <input
+              type="search"
+              value={playlistQuery}
+              onChange={(event) => setPlaylistQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.preventDefault();
+              }}
+            />
+          </label>
+          <p className="muted">{playlistDraft.length} selected</p>
+          <div className="playlist-picker" role="group" aria-label="Playlists">
+            {playlists
+              .filter((item) => item.name.toLowerCase().includes(playlistQuery.trim().toLowerCase()))
+              .slice()
+              .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }))
+              .map((playlist) => (
+                <label className="checks" key={playlist.id}>
+                  <input
+                    type="checkbox"
+                    checked={playlistDraft.includes(playlist.id)}
+                    disabled={playlistSaving}
+                    onChange={(event) => {
+                      setPlaylistDraft((current) =>
+                        event.target.checked ? [...current, playlist.id] : current.filter((item) => item !== playlist.id),
+                      );
+                    }}
+                  />
+                  {playlist.name}
+                </label>
+              ))}
+          </div>
+          {playlists.length === 0 && <p className="muted">No playlists yet.</p>}
+          {playlists.length > 0 && !playlists.some((item) => item.name.toLowerCase().includes(playlistQuery.trim().toLowerCase())) && (
+            <p className="muted">No matching playlists.</p>
+          )}
+          {playlistError && <p className="error">{playlistError}</p>}
+          <div className="row playlist-actions">
+            <button type="submit" title="Save playlist membership." disabled={playlistSaving}>
+              {playlistSaving ? "Saving" : "Save"}
+            </button>
+            <button type="button" className="secondary" title="Close without changing playlists." onClick={() => playlistDialog.current?.close()} disabled={playlistSaving}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      </dialog>
       <dialog className="dialog" ref={deleteDialog} aria-labelledby="delete-photo">
         <h2 id="delete-photo">Delete Photo</h2>
         <p>This removes the photo, the original file, and the quilt from the library.</p>
@@ -850,10 +1237,17 @@ function payload(photo: Photo) {
     tint: photo.tint ?? 0,
     hue: photo.hue ?? 0,
     depth_scale: photo.depth_scale,
+    depth_edge: photo.depth_edge === "black" || photo.depth_edge === "background" ? photo.depth_edge : "",
+    depth_source: photo.depth_source === "raft" || photo.depth_source === "defom" ? photo.depth_source : "",
+    depth_interpolate: photo.depth_interpolate !== false,
+    depth_stride: Math.min(240, Math.max(1, Math.round(photo.depth_stride ?? defaultFrameSkip(24)))),
     clip_start: photo.clip_start ?? 0,
     clip_end: photo.clip_end ?? 0,
     video_rotation: photo.video_rotation ?? 0,
-    audio_gain_db: photo.audio_gain_db ?? -5,
+    view_roll: photo.view_roll ?? 0,
+    audio_gain_db: photo.audio_gain_db ?? -25,
+    stereo_pack: photo.stereo_pack === "lr" || photo.stereo_pack === "tb" ? photo.stereo_pack : "",
+    stereo_eye: photo.stereo_eye === "rl" ? "rl" : photo.stereo_pack === "lr" || photo.stereo_pack === "tb" ? "lr" : "",
     layers: photo.layers,
     playlist_ids: photo.playlist_ids,
   };

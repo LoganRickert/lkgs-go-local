@@ -8,9 +8,11 @@ The container is the server. Uvicorn serves the API, the installed web app, and 
 ./start-docker.sh
 ```
 
-That builds `lkgs-local` and runs it with host networking. The process inside the image is uid 10001. The start script passes your user id instead, so `./data` stays writable by you. The SQLite database, the library, the publish folder, and downloaded depth models stay in that directory. Git ignores it.
+That builds `lkgs-local` and runs it with host networking. The process inside the image is uid 10001. The start script passes your user id instead, so `./data` stays writable by you. If that id has no login name in the image, the container sets one before the server starts, because Torch looks up a name when it opens its cache. The SQLite database, the library, the publish folder, and downloaded depth models stay in that directory. Git ignores it.
 
 `./start-docker.sh ffmpeg` builds the ffmpeg image instead and runs that. The photo image has no ffmpeg, so video upload is refused. Both commands use the container name `lkgs-local`. Stop one before starting the other.
+
+`./start-docker.sh ffmpeg-gpu` builds `lkgs-local-ffmpeg-gpu`. Depth Anything, RAFT, and quilt weaving run on the GPU, and video is decoded there. The file sent to the Go is encoded with x264. The host needs an NVIDIA driver and the NVIDIA container toolkit. The published tag is `main-ffmpeg-gpu`.
 
 Open `http://<this-computer>:8000`.
 
@@ -20,10 +22,10 @@ Open `http://<this-computer>:8000`.
 
 Pushes to `main` and version tags publish `ghcr.io/<owner>/lkgs-go-local` for `linux/amd64`. Pull requests build the image and do not push it.
 
-- `main` tracks the default branch. `main-ffmpeg` is that build with ffmpeg.
-- `sha-<commit>` is that exact build. `sha-<commit>-ffmpeg` is the ffmpeg image.
-- A tag `v1.2.3` also publishes `1.2.3`, `1.2`, `1`, and `latest`, and the same names with `-ffmpeg`.
-- A pre-release tag such as `v1.2.3-rc.1` publishes `1.2.3-rc.1` and does not move `latest`. The ffmpeg image is `1.2.3-rc.1-ffmpeg`.
+- `main` tracks the default branch. `main-ffmpeg` is that build with ffmpeg. `main-ffmpeg-gpu` is the ffmpeg build with CUDA.
+- `sha-<commit>` is that exact build. `sha-<commit>-ffmpeg` is the ffmpeg image. `sha-<commit>-ffmpeg-gpu` is the GPU image.
+- A tag `v1.2.3` also publishes `1.2.3`, `1.2`, `1`, and `latest`, and the same names with `-ffmpeg` and `-ffmpeg-gpu`.
+- A pre-release tag such as `v1.2.3-rc.1` publishes `1.2.3-rc.1` and does not move `latest`. The ffmpeg image is `1.2.3-rc.1-ffmpeg`. The GPU image is `1.2.3-rc.1-ffmpeg-gpu`.
 
 ## Advertise Address
 
@@ -43,7 +45,7 @@ Video Resolution uses the same 4k, 3k, 2k, and 1k quilt sizes, and it defaults t
 
 ## Depth Models
 
-The first depth job downloads Depth Anything V2 into `/data/models`. The default is the Small model on CPU. Base and Large are in Settings. Depth, quilt, and video renders share one worker, so a batch of photos waits in that line. Sending to a device is a second worker. A display, a sync, or a playlist publish does not wait for a render, and a render does not wait for a send. Changing the model takes effect on the next render. When the depth map is ready, that same job renders the first quilt with the defaults: fit to screen, the estimated focus, and Default Photo Depth. A video's first frame uses Default Video Depth instead. Saving the photo later replaces that quilt.
+The first depth job downloads Depth Anything V2 into `/data/models`. The default image and the ffmpeg image run the Small model on CPU. The `main-ffmpeg-gpu` image runs it on the GPU when the container is started with `--gpus all`. Base and Large are in Settings. Depth, quilt, and video renders share one worker, so a batch of photos waits in that line. Sending to a device is a second worker. A display, a sync, or a playlist publish does not wait for a render, and a render does not wait for a send. Changing the model takes effect on the next render. When the depth map is ready, that same job renders the first quilt with the defaults: fit to screen, the estimated focus, and Default Photo Depth. A video's first frame uses Default Video Depth instead. Saving the photo later replaces that quilt.
 
 The home page lists both queues. Cancel stops a job that is still waiting. A running video or send stops too. A depth or quilt that has already started finishes that step.
 
@@ -61,7 +63,7 @@ pnpm install
 pnpm dev
 ```
 
-Install `server[depth]` when you want real depth estimation outside Docker. Without it, depth jobs fail and the rest of the app still runs.
+`./scripts/install-depth.sh` installs CPU depth estimation outside Docker. `./scripts/install-depth.sh gpu` installs the CUDA build instead. Without either, depth jobs fail and the rest of the app still runs.
 
 ## Passphrase
 

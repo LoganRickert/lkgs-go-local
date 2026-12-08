@@ -26,7 +26,7 @@ export function PlaylistPage() {
   const [error, setError] = useState("");
   const [devices, setDevices] = useState<{ id: number; label: string }[]>([]);
   const [deviceId, setDeviceId] = useState(0);
-  const [sending, setSending] = useState<"" | "play" | "sync">("");
+  const [sending, setSending] = useState<"" | "play" | "sync" | "shuffle">("");
   const [phase, setPhase] = useState("");
   const [sendError, setSendError] = useState("");
   const playbackDialog = useRef<HTMLDialogElement>(null);
@@ -123,14 +123,15 @@ export function PlaylistPage() {
     ).then(setPlaylist).catch((reason: Error) => setStatus(reason.message));
   }
 
-  async function publishPlaylist(sync: boolean) {
-    setSending(sync ? "sync" : "play");
+  async function publishPlaylist(mode: "play" | "sync" | "shuffle") {
+    const phase = mode === "sync" ? "Syncing" : mode === "shuffle" ? "Shuffling" : "Playing";
+    setSending(mode);
     setSendError("");
-    setPhase(sync ? "Syncing" : "Playing");
-    setStatus(sync ? "Syncing" : "Playing");
+    setPhase(phase);
+    setStatus(phase);
     cancelSend.current = false;
     try {
-      const job = await api.publish(id, deviceId, sync);
+      const job = await api.publish(id, deviceId, mode === "sync", mode === "shuffle");
       const outcome = await watchJob(job.job_id, (message) => {
         setPhase(message);
         setStatus(message);
@@ -166,8 +167,9 @@ export function PlaylistPage() {
               </select>
             </label>
             <div className="actions">
-              <button type="button" onClick={() => publishPlaylist(false)} disabled={sending !== ""}>Play Playlist</button>
-              <button type="button" className="secondary" onClick={() => publishPlaylist(true)} disabled={sending !== ""}>Sync Playlist</button>
+              <button type="button" onClick={() => publishPlaylist("play")} disabled={sending !== ""}>Play Playlist</button>
+              <button type="button" className="secondary" onClick={() => publishPlaylist("sync")} disabled={sending !== ""}>Sync Playlist</button>
+              <button type="button" className="secondary" onClick={() => publishPlaylist("shuffle")} disabled={sending !== ""}>Send Shuffle</button>
             </div>
             {(sending || phase) && !sendError && (
               <div className="working-row">
