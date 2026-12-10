@@ -1,5 +1,7 @@
 """Playlists, publishing, and transfer."""
 
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -8,7 +10,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.config import Settings
 from app.deps import get_settings, require_auth
-from app.models import Device, Playlist, PlaylistItem
+from app.models import Device, Photo, Playlist, PlaylistItem
 from app.serialize import playlist_out
 from app.services.decks import DeckError, clean_transition
 from app.services.jobs import enqueue
@@ -67,6 +69,34 @@ def create_playlist(body: PlaylistIn, session: Session = Depends(require_auth)) 
 @router.get("/{playlist_id}")
 def get_playlist(playlist_id: int, session: Session = Depends(require_auth)) -> dict:
     return playlist_out(session, _playlist(session, playlist_id), with_items=True)
+
+
+@router.get("/{playlist_id}/size")
+def playlist_size(playlist_id: int, session: Session = Depends(require_auth)) -> dict:
+    """Bytes the Go stores for this playlist. Each item is its own file, even when the photo repeats."""
+
+    playlist = _playlist(session, playlist_id)
+    ids = [item.photo_id for item in playlist.items]
+    photos = {
+        photo.id: photo
+        for photo in session.scalars(select(Photo).where(Photo.id.in_(ids)))
+    } if ids else {}
+    total = 0
+    missing = 0
+    stills = 0
+    videos = 0
+    for item in playlist.items:
+        photo = photos.get(item.photo_id)
+        path = Path(photo.quilt_path) if photo is not None and photo.quilt_path else None
+        if path is None or not path.is_file():
+            missing += 1
+            continue
+        total += path.stat().st_size
+        if photo is not None and photo.media_type == "video":
+            videos += 1
+        else:
+            stills += 1
+    return {"bytes": total, "photos": stills, "videos": videos, "missing": missing}
 
 
 @router.patch("/{playlist_id}")

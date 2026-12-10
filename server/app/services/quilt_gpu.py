@@ -12,9 +12,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from app.services.lenticular import PLAY_H, SCREEN_H, SCREEN_W, _CENTER, _DPI, _INV_VIEW, _PITCH, _SLOPE
+from app.services.lenticular import PLAY_H, SCREEN_W, WeaveCalibration, _BUILTIN
 
-_SCREEN_UV: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_SCREEN_UV: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def render_forward_gpu(
@@ -126,16 +126,22 @@ def _fill(
     return torch.where(soften.unsqueeze(-1), blurred, canvas)
 
 
-def weave_panel_gpu(quilt: np.ndarray, columns: int, rows: int) -> np.ndarray:
+def weave_panel_gpu(
+    quilt: np.ndarray,
+    columns: int,
+    rows: int,
+    calibration: WeaveCalibration | None = None,
+) -> np.ndarray:
     """Sample a quilt into the panel. Coordinates match the CPU weave."""
 
     quilt_h, quilt_w = quilt.shape[:2]
     if quilt_h < 1 or quilt_w < 1:
         raise RuntimeError("GPU weave needs a quilt with pixels")
+    chosen = calibration or _BUILTIN
     with torch.inference_mode():
-        horizontal, vertical = _screen_uv(columns, rows)
+        horizontal, vertical = _screen_uv(columns, rows, chosen)
         rgb = torch.from_numpy(np.ascontiguousarray(quilt)).to("cuda").permute(2, 0, 1).unsqueeze(0).float()
-        picked = []
+        samples = []
         for channel in range(3):
             map_x = horizontal[channel] * quilt_w - 0.5
             map_y = (1.0 - vertical[channel]) * quilt_h - 0.5
@@ -149,25 +155,31 @@ def weave_panel_gpu(quilt: np.ndarray, columns: int, rows: int) -> np.ndarray:
                 padding_mode="border",
                 align_corners=False,
             )
-            picked.append(sampled[0, channel])
-        panel = torch.stack(picked, dim=-1).round().clamp(0, 255).to(torch.uint8)
+            samples.append(sampled[0])
+        red = 2 if chosen.flip_subp else 0
+        blue = 0 if chosen.flip_subp else 2
+        panel = torch.stack((samples[red][0], samples[1][1], samples[blue][2]), dim=-1)
+        panel = panel.round().clamp(0, 255).to(torch.uint8)
     return panel.cpu().numpy()
 
 
-def _screen_uv(columns: int, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _screen_uv(columns: int, rows: int, calibration: WeaveCalibration) -> tuple[torch.Tensor, torch.Tensor]:
     """Quilt coordinates for each subpixel, cached on the GPU.
 
     Built with CPU float32 so the view boundaries match numpy. CUDA float32
     flips a few of those boundaries.
     """
 
-    key = (int(columns), int(rows))
+    key = (int(columns), int(rows), calibration)
     found = _SCREEN_UV.get(key)
     if found is not None:
         return found
-    tilt = SCREEN_H / (SCREEN_W * _SLOPE)
-    subp = 1.0 / (SCREEN_W * 3.0)
-    pitch = ((_PITCH * SCREEN_W) / _DPI) * math.cos(math.atan(1.0 / _SLOPE))
+    sign = -1.0 if calibration.flip_x else 1.0
+    tilt = (calibration.screen_h / (calibration.screen_w * calibration.slope)) * sign
+    subp = (1.0 / (calibration.screen_w * 3.0)) * sign
+    pitch = ((calibration.pitch * calibration.screen_w) / calibration.dpi) * math.cos(
+        math.atan(1.0 / calibration.slope)
+    )
     view_count = float(columns * rows)
     cols = float(columns)
     row_count = float(rows)
@@ -176,9 +188,13 @@ def _screen_uv(columns: int, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
     channel = torch.arange(3, dtype=torch.float32)[:, None, None]
     uv_x = xs[None, :]
     uv_y = (1.0 - ys)[:, None]
-    view = (uv_x + channel * subp + uv_y * tilt) * pitch - _CENTER
+    if calibration.flip_x:
+        uv_x = 1.0 - uv_x
+    if calibration.flip_y:
+        uv_y = 1.0 - uv_y
+    view = (uv_x + channel * subp + uv_y * tilt) * pitch - calibration.center
     view = torch.remainder(view + torch.ceil(torch.abs(view)), 1.0)
-    if _INV_VIEW:
+    if calibration.inv_view:
         view = 1.0 - view
     index = torch.clamp(torch.floor(view * view_count), 0.0, view_count - 1.0)
     tile_x = torch.remainder(index, cols)

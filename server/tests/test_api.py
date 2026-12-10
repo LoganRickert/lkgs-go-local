@@ -43,6 +43,34 @@ def test_download_playlist_is_json_and_photos_are_a_zip():
     assert stored["name"] == "Evening"
 
 
+def test_playlist_size_sums_rendered_files_and_counts_the_rest():
+    from app.models import Photo, PlaylistItem
+
+    app = create_app()
+    client = TestClient(app)
+    created = client.post("/api/playlists", json={"name": "Evening"})
+    assert created.status_code == 200, created.text
+    playlist_id = created.json()["id"]
+    session = app.state.session_factory()
+    quilt = app.state.settings.library_dir / "size" / "quilt.jpg"
+    quilt.parent.mkdir(parents=True, exist_ok=True)
+    quilt.write_bytes(b"x" * 2500)
+    ready = Photo(title="Ready", media_type="photo", quilt_path=str(quilt), depth_status="done")
+    waiting = Photo(title="Waiting", media_type="photo", depth_status="queued")
+    session.add_all([ready, waiting])
+    session.flush()
+    session.add_all([
+        PlaylistItem(playlist_id=playlist_id, photo_id=ready.id, position=0),
+        PlaylistItem(playlist_id=playlist_id, photo_id=ready.id, position=1),
+        PlaylistItem(playlist_id=playlist_id, photo_id=waiting.id, position=2),
+    ])
+    session.commit()
+    session.close()
+    sized = client.get(f"/api/playlists/{playlist_id}/size")
+    assert sized.status_code == 200, sized.text
+    assert sized.json() == {"bytes": 5000, "photos": 2, "videos": 0, "missing": 1}
+
+
 def test_playlist_json_import_links_a_photo_and_lists_covers():
     import json
 
@@ -96,6 +124,29 @@ def test_playlist_membership_save_leaves_the_rest_of_the_photo():
     after = client.get("/api/jobs")
     assert after.status_code == 200, after.text
     assert [job["id"] for job in after.json()] == [job["id"] for job in before.json()]
+
+
+def test_pause_renders_leaves_queued_depth_waiting():
+    app = create_app()
+    client = TestClient(app)
+    uploaded = client.post("/api/photos", files=[("files", ("hold.png", _png(), "image/png"))])
+    assert uploaded.status_code == 200, uploaded.text
+    assert client.get("/api/jobs/pause").json()["paused"] is False
+    paused = client.put("/api/jobs/pause", json={"paused": True})
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["paused"] is True
+    session = app.state.session_factory()
+    try:
+        assert run_available(session, app.state.settings) is False
+    finally:
+        session.close()
+    waiting = client.get("/api/jobs", params={"active": "true"})
+    assert waiting.status_code == 200, waiting.text
+    assert any(job["status"] == "queued" and job["kind"] == "depth" for job in waiting.json())
+    resumed = client.put("/api/jobs/pause", json={"paused": False})
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["paused"] is False
+    assert client.get("/api/jobs/pause").json()["paused"] is False
 
 
 def test_photo_list_pages_without_loading_the_rest():
@@ -287,11 +338,14 @@ def test_other_formats_become_jpeg():
 def test_default_depth_is_applied_when_the_map_is_ready():
     app = create_app()
     client = TestClient(app)
-    saved = client.put("/api/settings", json={"default_depth": 40})
+    saved = client.put("/api/settings", json={"default_depth": 40, "default_depth_ease": 0.4})
     assert saved.status_code == 200, saved.text
     assert saved.json()["default_depth"] == 40
+    assert saved.json()["default_depth_ease"] == 0.4
     rejected = client.put("/api/settings", json={"default_depth": 250})
     assert rejected.status_code == 400
+    rejected_ease = client.put("/api/settings", json={"default_depth_ease": 1.5})
+    assert rejected_ease.status_code == 400
 
     response = client.post("/api/photos", files=[("files", ("portrait.png", _png(), "image/png"))])
     assert response.status_code == 200, response.text
@@ -309,9 +363,10 @@ def test_default_depth_is_applied_when_the_map_is_ready():
         body = client.get(f"/api/photos/{photo['id']}").json()
         assert body["depth_scale"] == 40
         assert body["suggested_depth_scale"] == 40
+        assert body["depth_ease"] == 0.4
     finally:
         session.close()
-        client.put("/api/settings", json={"default_depth": 75})
+        client.put("/api/settings", json={"default_depth": 75, "default_depth_ease": 0})
 
 
 def test_health_and_upload_queue():
@@ -647,7 +702,7 @@ def test_save_pushes_only_devices_showing_the_photo():
 
 def test_display_photo_uses_display_not_slot_001(monkeypatch):
     from app.models import Device, Photo
-    from app.services.decks import DECK_NAME, TOOLKIT_NAME
+    from app.services.decks import DECK_NAME
     from app.services.jobs import enqueue
     from app.services.protocol import DeviceReply
     from app.services.publish import publish_single
@@ -710,7 +765,6 @@ def test_display_photo_uses_display_not_slot_001(monkeypatch):
     assert sent == [
         "display_qs11x6a0.56.jpg",
         DECK_NAME,
-        TOOLKIT_NAME,
     ]
     assert photo.device_basename == "slot_003_qs11x6a0.56.jpg"
     shown.status = "done"
@@ -724,7 +778,7 @@ def test_display_photo_uses_display_not_slot_001(monkeypatch):
     sent.clear()
     fresh = enqueue(session, "display", photo_id=photo.id, device_id=device.id, force=True, message="Queued")
     publish_single(session, settings, fresh)
-    assert sent == ["display_qs11x6a0.56.jpg", DECK_NAME, TOOLKIT_NAME]
+    assert sent == ["display_qs11x6a0.56.jpg", DECK_NAME]
     for job in (quiet, shown, saved, fresh):
         job.status = "done"
     session.commit()
@@ -790,6 +844,220 @@ def test_sync_photo_and_sync_video_use_the_unique_name(monkeypatch):
     session.close()
 
 
+def test_play_playlist_keeps_a_unique_video_already_on_the_device(monkeypatch):
+    import json
+
+    from app.models import Device, Photo, Playlist, PlaylistItem
+    from app.services.decks import DECK_NAME
+    from app.services.jobs import enqueue
+    from app.services.protocol import DeviceReply
+    from app.services.publish import publish_playlist, publish_single
+
+    sent: list[str] = []
+
+    class FakeClient:
+        def __init__(self, ip: str, timeout: float = 8.0) -> None:
+            self.ip = ip
+
+        def getm(self, url: str) -> DeviceReply:
+            sent.append(url.rsplit("/", 1)[-1])
+            return DeviceReply({"ack": 0})
+
+        def call(self, cmd: str, val=None) -> DeviceReply:
+            return DeviceReply({"ack": 0})
+
+    monkeypatch.setattr("app.services.publish.GoClient", FakeClient)
+    monkeypatch.setattr("app.services.publish.wait_for_fetch", lambda *args, **kwargs: True)
+    monkeypatch.setattr("app.services.publish._pause", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.services.publish._wait_ready", lambda *args, **kwargs: None)
+
+    app = create_app()
+    settings = app.state.settings
+    video = settings.library_dir / "clip.mp4"
+    still = settings.library_dir / "still.jpg"
+    video.parent.mkdir(parents=True, exist_ok=True)
+    video.write_bytes(b"video")
+    still.write_bytes(b"still")
+    session = app.state.session_factory()
+    clip = Photo(
+        title="Clip",
+        media_type="video",
+        quilt_path=str(video),
+        unique_on_device=True,
+        depth_status="done",
+        settings_hash="clip",
+    )
+    photo = Photo(
+        title="Still",
+        media_type="photo",
+        quilt_path=str(still),
+        unique_on_device=False,
+        depth_status="done",
+        settings_hash="still",
+    )
+    playlist = Playlist(name="Show", transition="HardCut", duration_ms=8000)
+    device = Device(ip="10.0.0.9", label="Go")
+    session.add_all([clip, photo, playlist, device])
+    session.flush()
+    display = enqueue(session, "display", photo_id=clip.id, device_id=device.id, force=True, message="Queued")
+    publish_single(session, settings, display)
+    unique = sent[0]
+    assert unique.endswith("_qs11x6a0.56.mp4")
+    assert not unique.startswith("display")
+    display.status = "done"
+    session.add_all(
+        [
+            PlaylistItem(playlist_id=playlist.id, photo_id=clip.id, position=0),
+            PlaylistItem(playlist_id=playlist.id, photo_id=photo.id, position=1),
+        ]
+    )
+    session.flush()
+    sent.clear()
+    play = enqueue(
+        session,
+        "publish",
+        playlist_id=playlist.id,
+        device_id=device.id,
+        force=False,
+        message="Queued",
+    )
+    publish_playlist(session, settings, play)
+    assert unique not in sent
+    assert not any(name.startswith("display_video") for name in sent)
+    assert any(name.startswith("display_001") for name in sent)
+    deck = json.loads((settings.publish_dir / DECK_NAME).read_text())
+    assert deck["cards"][0]["path"] == unique
+    play.status = "done"
+    sent.clear()
+    sync = enqueue(
+        session,
+        "publish",
+        playlist_id=playlist.id,
+        device_id=device.id,
+        force=True,
+        message="Queued",
+    )
+    fresh_path = settings.library_dir / "fresh.jpg"
+    fresh_path.write_bytes(b"fresh")
+    fresh = Photo(
+        title="Fresh",
+        media_type="photo",
+        quilt_path=str(fresh_path),
+        unique_on_device=True,
+        depth_status="done",
+        settings_hash="fresh",
+    )
+    session.add(fresh)
+    session.flush()
+    session.add(PlaylistItem(playlist_id=playlist.id, photo_id=fresh.id, position=2))
+    session.flush()
+    publish_playlist(session, settings, sync)
+    assert unique not in sent
+    assert fresh.device_basename in sent
+    assert any(name.startswith("display_001") for name in sent)
+    sync.status = "done"
+    session.commit()
+    session.close()
+
+
+def test_a_photo_does_not_replace_a_unique_video_with_black(monkeypatch):
+    from datetime import datetime, timezone
+
+    from app.models import Device, DeviceFile, Photo
+    from app.services.jobs import enqueue
+    from app.services.protocol import DeviceReply
+    from app.services.publish import publish_single
+
+    sent: list[str] = []
+
+    class FakeClient:
+        def __init__(self, ip: str, timeout: float = 8.0) -> None:
+            self.ip = ip
+
+        def getm(self, url: str) -> DeviceReply:
+            sent.append(url.rsplit("/", 1)[-1])
+            return DeviceReply({"ack": 0})
+
+        def call(self, cmd: str, val=None) -> DeviceReply:
+            return DeviceReply({"ack": 0})
+
+    def fake_black(settings, preset, fps, crf):
+        path = settings.data_dir / "black" / "stub.mp4"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"black")
+        return path
+
+    monkeypatch.setattr("app.services.publish.GoClient", FakeClient)
+    monkeypatch.setattr("app.services.publish.wait_for_fetch", lambda *args, **kwargs: True)
+    monkeypatch.setattr("app.services.publish._pause", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.services.publish._wait_ready", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.services.video.black_video", fake_black)
+
+    app = create_app()
+    settings = app.state.settings
+    still = settings.library_dir / "still.jpg"
+    still.parent.mkdir(parents=True, exist_ok=True)
+    still.write_bytes(b"still")
+    session = app.state.session_factory()
+    photo = Photo(title="Still", media_type="photo", quilt_path=str(still), depth_status="done", settings_hash="still")
+    clip = Photo(
+        title="Clip",
+        media_type="video",
+        quilt_path=str(still),
+        unique_on_device=True,
+        device_basename="display_video_saved_qs11x6a0.56.mp4",
+        depth_status="done",
+        settings_hash="clip",
+    )
+    numbered = Photo(
+        title="Numbered",
+        media_type="video",
+        quilt_path=str(still),
+        unique_on_device=False,
+        depth_status="done",
+        settings_hash="numbered",
+    )
+    device = Device(ip="10.0.0.9", label="Go")
+    session.add_all([photo, clip, numbered, device])
+    session.flush()
+    now = datetime.now(timezone.utc)
+    session.add_all(
+        [
+            DeviceFile(
+                device_id=device.id,
+                photo_id=clip.id,
+                basename="display_video_saved_qs11x6a0.56.mp4",
+                settings_hash="clip",
+                uploaded_at=now,
+            ),
+            DeviceFile(
+                device_id=device.id,
+                photo_id=clip.id,
+                basename="aa11bb22cc33dd44ee55ff6677889900_qs11x6a0.56.mp4",
+                settings_hash="clip",
+                uploaded_at=now,
+            ),
+            DeviceFile(
+                device_id=device.id,
+                photo_id=numbered.id,
+                basename="display_video_01_qs11x6a0.56.mp4",
+                settings_hash="numbered",
+                uploaded_at=now,
+            ),
+        ]
+    )
+    session.flush()
+    job = enqueue(session, "display", photo_id=photo.id, device_id=device.id, force=True, message="Queued")
+    publish_single(session, settings, job)
+    assert "display_video_saved_qs11x6a0.56.mp4" not in sent
+    assert "aa11bb22cc33dd44ee55ff6677889900_qs11x6a0.56.mp4" not in sent
+    assert "display_video_01_qs11x6a0.56.mp4" in sent
+    assert (settings.publish_dir / "display_video_01_qs11x6a0.56.mp4").read_bytes() == b"black"
+    job.status = "done"
+    session.commit()
+    session.close()
+
+
 def test_playlist_play_does_not_send_a_quilt_sidecar(monkeypatch):
     from app.models import Device, Photo, Playlist, PlaylistItem
     from app.services.decks import DECK_NAME, TOOLKIT_NAME
@@ -840,7 +1108,8 @@ def test_playlist_play_does_not_send_a_quilt_sidecar(monkeypatch):
     session.flush()
     job = enqueue(session, "publish", playlist_id=playlist.id, device_id=device.id, force=False, message="Queued")
     publish_playlist(session, settings, job)
-    assert sent == ["display_001_qs11x6a0.56.jpg", DECK_NAME, TOOLKIT_NAME]
+    assert sent == ["display_001_qs11x6a0.56.jpg", DECK_NAME]
+    assert TOOLKIT_NAME not in sent
     assert photo.device_basename == "slot_004_qs11x6a0.56.jpg"
     assert all(not name.endswith(".jpg.json") for name in sent)
     job.status = "done"
@@ -849,7 +1118,8 @@ def test_playlist_play_does_not_send_a_quilt_sidecar(monkeypatch):
     sent.clear()
     returned = enqueue(session, "publish", playlist_id=playlist.id, device_id=device.id, force=False, message="Queued")
     publish_playlist(session, settings, returned)
-    assert sent == [DECK_NAME, TOOLKIT_NAME]
+    assert sent == [DECK_NAME]
+    assert TOOLKIT_NAME not in sent
     returned.status = "done"
     sent.clear()
     again = enqueue(session, "publish", playlist_id=playlist.id, device_id=device.id, force=False, message="Queued")
@@ -865,12 +1135,20 @@ def test_playlist_play_does_not_send_a_quilt_sidecar(monkeypatch):
     assert sent == [DECK_NAME]
     timed.status = "done"
 
-    photo.settings_hash = "changed-quilt"
+    quilt.touch()
     sent.clear()
     edited = enqueue(session, "publish", playlist_id=playlist.id, device_id=device.id, force=False, message="Queued")
     publish_playlist(session, settings, edited)
     assert sent == ["display_001_qs11x6a0.56.jpg"]
     edited.status = "done"
+
+    photo.settings_hash = "saved-in-place"
+    sent.clear()
+    held = enqueue(session, "publish", playlist_id=playlist.id, device_id=device.id, force=False, message="Queued")
+    publish_playlist(session, settings, held)
+    assert sent == []
+    assert held.message == "Playlist is already on the device"
+    held.status = "done"
 
     playlist.name = "Night"
     sent.clear()
@@ -881,7 +1159,7 @@ def test_playlist_play_does_not_send_a_quilt_sidecar(monkeypatch):
     renamed.status = "done"
 
     playlist.duration_ms = 15000
-    photo.settings_hash = "saved-in-place"
+    quilt.touch()
     sent.clear()
     saved = enqueue(
         session,
@@ -899,9 +1177,85 @@ def test_playlist_play_does_not_send_a_quilt_sidecar(monkeypatch):
     sent.clear()
     forced = enqueue(session, "publish", playlist_id=playlist.id, device_id=device.id, force=True, message="Queued")
     publish_playlist(session, settings, forced)
-    assert sent == ["display_001_qs11x6a0.56.jpg", DECK_NAME, TOOLKIT_NAME]
-    for finished in (job, returned, again, timed, edited, renamed, saved, forced):
+    assert sent == ["display_001_qs11x6a0.56.jpg", DECK_NAME]
+    assert TOOLKIT_NAME not in sent
+    for finished in (job, returned, again, timed, edited, held, renamed, saved, forced):
         finished.status = "done"
+    session.commit()
+    session.close()
+
+
+def test_play_uploads_only_quilts_rendered_after_the_last_send(monkeypatch):
+    from sqlalchemy import select
+
+    from app.models import Device, Job, Photo, Playlist, PlaylistItem
+    from app.services.jobs import enqueue
+    from app.services.protocol import DeviceReply
+    from app.services.publish import publish_playlist
+
+    sent: list[str] = []
+
+    class FakeClient:
+        def __init__(self, ip: str, timeout: float = 8.0) -> None:
+            self.ip = ip
+
+        def getm(self, url: str) -> DeviceReply:
+            sent.append(url.rsplit("/", 1)[-1])
+            return DeviceReply({"ack": 0})
+
+        def call(self, cmd: str, val=None) -> DeviceReply:
+            return DeviceReply({"ack": 0})
+
+    monkeypatch.setattr("app.services.publish.GoClient", FakeClient)
+    monkeypatch.setattr("app.services.publish.wait_for_fetch", lambda *args, **kwargs: True)
+    monkeypatch.setattr("app.services.publish._pause", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.services.publish._wait_ready", lambda *args, **kwargs: None)
+
+    app = create_app()
+    settings = app.state.settings
+    still = settings.library_dir / "still.jpg"
+    video = settings.library_dir / "clip.mp4"
+    still.parent.mkdir(parents=True, exist_ok=True)
+    still.write_bytes(b"still-v1")
+    video.write_bytes(b"video-v1")
+    session = app.state.session_factory()
+    photo = Photo(title="Still", media_type="photo", quilt_path=str(still), depth_status="done", settings_hash="still")
+    clip = Photo(title="Clip", media_type="video", quilt_path=str(video), depth_status="done", settings_hash="clip")
+    playlist = Playlist(name="Show", transition="HardCut", duration_ms=8000)
+    device = Device(ip="10.0.0.9", label="Go")
+    session.add_all([photo, clip, playlist, device])
+    session.flush()
+    session.add_all(
+        [
+            PlaylistItem(playlist_id=playlist.id, photo_id=photo.id, position=0),
+            PlaylistItem(playlist_id=playlist.id, photo_id=clip.id, position=1),
+        ]
+    )
+    session.flush()
+    first = enqueue(session, "publish", playlist_id=playlist.id, device_id=device.id, force=False, message="Queued")
+    publish_playlist(session, settings, first)
+    assert any(name.startswith("display_001") for name in sent)
+    assert any(name.startswith("display_video_01") for name in sent)
+    first.status = "done"
+    sent.clear()
+
+    clip.settings_hash = "saved-not-rendered"
+    still.touch()
+    played = enqueue(session, "publish", playlist_id=playlist.id, device_id=device.id, force=False, message="Queued")
+    publish_playlist(session, settings, played)
+    assert any(name.startswith("display_001") for name in sent)
+    assert not any(name.startswith("display_video") for name in sent)
+    assert session.scalar(select(Job).where(Job.kind == "video", Job.photo_id == clip.id)) is None
+    played.status = "done"
+    sent.clear()
+
+    video.write_bytes(b"video-v2")
+    again = enqueue(session, "publish", playlist_id=playlist.id, device_id=device.id, force=False, message="Queued")
+    publish_playlist(session, settings, again)
+    assert any(name.startswith("display_video_01") for name in sent)
+    assert not any(name.startswith("display_001") for name in sent)
+    assert session.scalar(select(Job).where(Job.kind == "video", Job.photo_id == clip.id)) is None
+    again.status = "done"
     session.commit()
     session.close()
 
@@ -954,6 +1308,10 @@ def test_a_video_can_turn_depth_interpolation_off_and_limit_the_skip():
     session.commit()
     photo_id = photo.id
     session.close()
+
+    created = client.get(f"/api/photos/{photo_id}")
+    assert created.status_code == 200, created.text
+    assert created.json()["depth_interpolate"] is False
 
     saved = client.patch(f"/api/photos/{photo_id}", json={"depth_interpolate": False, "depth_stride": 900})
     assert saved.status_code == 200, saved.text
@@ -1511,3 +1869,105 @@ def test_replacing_a_published_file_leaves_an_open_download_intact():
     opened.close()
     assert (settings.publish_dir / "shown.bin").read_bytes() == b"b" * 4
     assert list(settings.publish_dir.glob(".shown.bin.*.writing")) == []
+
+
+def test_sync_playlist_uploads_the_deck_and_not_the_video(monkeypatch):
+    import json
+
+    from app.models import Device, Photo
+    from app.services.decks import DECK_NAME, TOOLKIT_NAME
+    from app.services.jobs import enqueue
+    from app.services.protocol import DeviceReply
+    from app.services.publish import publish_single
+
+    sent: list[str] = []
+
+    class FakeClient:
+        def __init__(self, ip: str, timeout: float = 8.0) -> None:
+            self.ip = ip
+
+        def getm(self, url: str) -> DeviceReply:
+            sent.append(url.rsplit("/", 1)[-1])
+            return DeviceReply({"ack": 0})
+
+        def call(self, cmd: str, val=None) -> DeviceReply:
+            return DeviceReply({"ack": 0})
+
+    monkeypatch.setattr("app.services.publish.GoClient", FakeClient)
+    monkeypatch.setattr("app.services.publish.wait_for_fetch", lambda *args, **kwargs: True)
+    monkeypatch.setattr("app.services.publish._pause", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.services.publish._wait_ready", lambda *args, **kwargs: None)
+
+    app = create_app()
+    settings = app.state.settings
+    video = settings.library_dir / "clip.mp4"
+    video.parent.mkdir(parents=True, exist_ok=True)
+    video.write_bytes(b"video-bytes")
+    session = app.state.session_factory()
+    photo = Photo(title="Clip", media_type="video", quilt_path=str(video), depth_status="done")
+    device = Device(ip="10.0.0.4", label="Go")
+    session.add_all([photo, device])
+    session.commit()
+    job = enqueue(
+        session,
+        "display",
+        photo_id=photo.id,
+        device_id=device.id,
+        deck_only=True,
+        force=False,
+        skip_deck=False,
+        message="Queued",
+    )
+    publish_single(session, settings, job)
+    session.commit()
+    assert sent == [DECK_NAME]
+    assert TOOLKIT_NAME not in sent
+    deck = json.loads((settings.publish_dir / DECK_NAME).read_text(encoding="utf-8"))
+    assert len(deck["cards"]) == 1
+    assert deck["cards"][0]["type"] == "AudioVideo"
+    assert deck["cards"][0]["path"].endswith(".mp4")
+    assert video.read_bytes() == b"video-bytes"
+    session.close()
+
+
+def test_sync_currently_playing_uploads_only_that_file(monkeypatch):
+    import json
+
+    from app.models import Device
+    from app.services.decks import DECK_ON_DEVICE, TOOLKIT_NAME
+    from app.services.jobs import enqueue
+    from app.services.protocol import DeviceReply
+    from app.services.publish import publish_pin
+
+    sent: list[str] = []
+
+    class FakeClient:
+        def __init__(self, ip: str, timeout: float = 8.0) -> None:
+            self.ip = ip
+
+        def getm(self, url: str) -> DeviceReply:
+            sent.append(url.rsplit("/", 1)[-1])
+            return DeviceReply({"ack": 0})
+
+        def call(self, cmd: str, val=None) -> DeviceReply:
+            return DeviceReply({"ack": 0})
+
+    monkeypatch.setattr("app.services.publish.GoClient", FakeClient)
+    monkeypatch.setattr("app.services.publish.wait_for_fetch", lambda *args, **kwargs: True)
+    monkeypatch.setattr("app.services.publish._pause", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.services.publish._wait_ready", lambda *args, **kwargs: None)
+
+    app = create_app()
+    settings = app.state.settings
+    session = app.state.session_factory()
+    device = Device(ip="10.0.0.4", label="Go")
+    session.add(device)
+    session.commit()
+    job = enqueue(session, "pin", device_id=device.id, message="Queued")
+    publish_pin(session, settings, job)
+    session.commit()
+    assert sent == [TOOLKIT_NAME]
+    pin = json.loads((settings.publish_dir / TOOLKIT_NAME).read_text(encoding="utf-8"))
+    assert pin["playlists"] == [{"title": "Go Playlist", "path": DECK_ON_DEVICE}]
+    assert job.message == "currentlyPlaying is on the device"
+    session.close()

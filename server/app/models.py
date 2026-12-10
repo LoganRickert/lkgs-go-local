@@ -30,6 +30,7 @@ class Device(Base):
     last_diagnostics_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     diagnostics_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     discovery_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    calibration_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     activities: Mapped[list["Activity"]] = relationship(back_populates="device")
 
@@ -64,11 +65,12 @@ class Photo(Base):
     tint: Mapped[float] = mapped_column(Float, default=0.0)
     hue: Mapped[float] = mapped_column(Float, default=0.0)
     depth_scale: Mapped[float] = mapped_column(Float, default=75.0)
+    depth_ease: Mapped[float] = mapped_column(Float, default=0.0)
     depth_edge: Mapped[str] = mapped_column(String(16), default="")
     stereo_pack: Mapped[str] = mapped_column(String(8), default="")
     stereo_eye: Mapped[str] = mapped_column(String(8), default="")
     depth_source: Mapped[str] = mapped_column(String(8), default="")
-    depth_interpolate: Mapped[bool] = mapped_column(Boolean, default=True)
+    depth_interpolate: Mapped[bool] = mapped_column(Boolean, default=False)
     depth_stride: Mapped[int] = mapped_column(Integer, default=6)
     suggested_depth_scale: Mapped[float] = mapped_column(Float, default=75.0)
     output_format: Mapped[str | None] = mapped_column(String(8), nullable=True)
@@ -80,6 +82,8 @@ class Photo(Base):
     source_duration: Mapped[float] = mapped_column(Float, default=0.0)
     video_rotation: Mapped[int] = mapped_column(Integer, default=0)
     view_roll: Mapped[float] = mapped_column(Float, default=0.0)
+    keyframes_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    keyframe_interval: Mapped[float] = mapped_column(Float, default=1.0)
     audio_gain_db: Mapped[float] = mapped_column(Float, default=-25.0)
     video_frame: Mapped[int] = mapped_column(Integer, default=0)
     video_status: Mapped[str] = mapped_column(String(16), default="")
@@ -92,6 +96,11 @@ class Photo(Base):
         back_populates="photo",
         cascade="all, delete-orphan",
         order_by="Layer.sort_order",
+    )
+    keyframes: Mapped[list["Keyframe"]] = relationship(
+        back_populates="photo",
+        cascade="all, delete-orphan",
+        order_by="Keyframe.time_ms",
     )
 
 
@@ -126,14 +135,34 @@ class Layer(Base):
     bold: Mapped[bool] = mapped_column(Boolean, default=False)
     italic: Mapped[bool] = mapped_column(Boolean, default=False)
     align: Mapped[str] = mapped_column(String(16), default="left")
+    valign: Mapped[str] = mapped_column(String(16), default="top")
     radius: Mapped[float] = mapped_column(Float, default=0.0)
     rotation: Mapped[float] = mapped_column(Float, default=0.0)
+    asset: Mapped[str] = mapped_column(String(64), default="")
+    fit: Mapped[str] = mapped_column(String(8), default="")
     depth: Mapped[float] = mapped_column(Float, default=1.0)
+    thickness: Mapped[float] = mapped_column(Float, default=0.0)
     blend: Mapped[bool] = mapped_column(Boolean, default=False)
     sliced: Mapped[bool] = mapped_column(Boolean, default=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
 
     photo: Mapped[Photo] = relationship(back_populates="layers")
+
+
+class Keyframe(Base):
+    """One edited step on a video. Time is seconds from the start of the source file."""
+
+    __tablename__ = "keyframes"
+    __table_args__ = (UniqueConstraint("photo_id", "time_ms"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    photo_id: Mapped[int] = mapped_column(ForeignKey("photos.id", ondelete="CASCADE"), index=True)
+    time_ms: Mapped[int] = mapped_column(Integer, default=0)
+    time: Mapped[float] = mapped_column(Float, default=0.0)
+    framing_json: Mapped[str] = mapped_column(Text, default="{}")
+    layers_json: Mapped[str] = mapped_column(Text, default="{}")
+
+    photo: Mapped[Photo] = relationship(back_populates="keyframes")
 
 
 class Playlist(Base):
@@ -194,6 +223,7 @@ class Job(Base):
     error: Mapped[str] = mapped_column(Text, default="")
     force: Mapped[bool] = mapped_column(Boolean, default=False)
     skip_deck: Mapped[bool] = mapped_column(Boolean, default=False)
+    deck_only: Mapped[bool] = mapped_column(Boolean, default=False)
     shuffle: Mapped[bool] = mapped_column(Boolean, default=False)
     as_photo: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

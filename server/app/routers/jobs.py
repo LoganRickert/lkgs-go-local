@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -6,8 +7,26 @@ from app.deps import require_auth
 from app.models import Job
 from app.serialize import job_out
 from app.services.jobs import cancel_job
+from app.services.settings_store import get_value, set_values
 
 router = APIRouter(prefix="/api/jobs")
+
+
+class PauseIn(BaseModel):
+    paused: bool
+
+
+@router.get("/pause")
+def read_pause(response: Response, session: Session = Depends(require_auth)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    return {"paused": bool(get_value(session, "renders_paused"))}
+
+
+@router.put("/pause")
+def write_pause(body: PauseIn, response: Response, session: Session = Depends(require_auth)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    set_values(session, {"renders_paused": body.paused})
+    return {"paused": bool(body.paused)}
 
 
 @router.post("/{job_id}/cancel")

@@ -19,6 +19,7 @@ from app.models import Device, Job, Layer, Photo, PlaylistItem, stereo_values, u
 from app.serialize import photo_out
 from app.services.fonts import known_font
 from app.services.hashing import sha256_bytes
+from app.services.layers import ASSET_NAME
 from app.services.jobs import enqueue
 from app.services.library_store import (
     clear_derived,
@@ -37,6 +38,7 @@ router = APIRouter(prefix="/api/photos")
 
 
 class LayerIn(BaseModel):
+    id: int | None = None
     kind: str = "rect"
     text: str = ""
     color: str = "#000000"
@@ -50,12 +52,16 @@ class LayerIn(BaseModel):
     bold: bool = False
     italic: bool = False
     align: str = "left"
+    valign: str = "top"
     radius: float = 0
     rotation: float = 0
     depth: float = 1
+    thickness: float = 0
     blend: bool = False
     sliced: bool = False
     enabled: bool = True
+    asset: str = ""
+    fit: str = ""
 
 
 class PhotoIn(BaseModel):
@@ -75,6 +81,7 @@ class PhotoIn(BaseModel):
     tint: float | None = None
     hue: float | None = None
     depth_scale: float | None = None
+    depth_ease: float | None = None
     depth_edge: str | None = None
     depth_source: str | None = None
     depth_interpolate: bool | None = None
@@ -84,6 +91,9 @@ class PhotoIn(BaseModel):
     clip_end: float | None = None
     video_rotation: int | None = None
     view_roll: float | None = None
+    keyframes_enabled: bool | None = None
+    keyframe_interval: float | None = None
+    keyframes: list[dict] | None = None
     audio_gain_db: float | None = None
     stereo_pack: str | None = None
     stereo_eye: str | None = None
@@ -91,10 +101,15 @@ class PhotoIn(BaseModel):
     playlist_ids: list[int] | None = None
 
 
+class RenderBody(BaseModel):
+    device_id: int = 0
+
+
 class SyncBody(BaseModel):
     device_id: int
     sync_display: bool = False
     as_photo: bool = False
+    deck_only: bool = False
 
 
 class RotateIn(BaseModel):
@@ -172,6 +187,8 @@ async def upload_photos(
             depth_status="queued",
             stereo_pack=layout,
             stereo_eye=order,
+            depth_ease=float(get_value(session, "default_depth_ease")),
+            unique_on_device=bool(get_value(session, "default_unique_on_device")),
         )
         session.add(photo)
         session.flush()
@@ -212,6 +229,7 @@ async def upload_quilt(
         depth_status="done",
         focus=0.5,
         depth_scale=1,
+        unique_on_device=bool(get_value(session, "default_unique_on_device")),
     )
     session.add(photo)
     session.flush()
@@ -321,7 +339,7 @@ def update_photo(
     if body.pan_y is not None:
         photo.pan_y = float(body.pan_y)
     if body.zoom is not None:
-        photo.zoom = max(float(body.zoom), 1.0)
+        photo.zoom = max(float(body.zoom), 0.05)
     if body.focus is not None:
         photo.focus = min(max(float(body.focus), 0.0), 1.0)
     if body.brightness is not None:
@@ -338,6 +356,8 @@ def update_photo(
         photo.hue = min(max(float(body.hue), -180.0), 180.0)
     if body.depth_scale is not None:
         photo.depth_scale = max(float(body.depth_scale), 0.0)
+    if body.depth_ease is not None:
+        photo.depth_ease = min(max(float(body.depth_ease), 0.0), 1.0)
     if body.depth_edge is not None:
         if body.depth_edge not in {"", "black", "background"}:
             raise HTTPException(status_code=400, detail="Depth edge must be continuous, black, or background")
@@ -398,38 +418,22 @@ def update_photo(
         from app.services.projection import clamped_roll
 
         photo.view_roll = clamped_roll(body.view_roll)
+    if body.keyframes_enabled is not None:
+        photo.keyframes_enabled = bool(body.keyframes_enabled)
+    if body.keyframe_interval is not None:
+        from app.services.keyframes import clamp_interval
+
+        photo.keyframe_interval = clamp_interval(body.keyframe_interval)
+    ordered_layers = None
+    if body.layers is not None:
+        ordered_layers = _replace_layers(photo, body.layers, settings)
+        session.flush()
+    if body.keyframes is not None:
+        from app.services.keyframes import replace_keyframes
+
+        replace_keyframes(session, photo, body.keyframes, ordered_layers if ordered_layers is not None else list(photo.layers))
     if body.audio_gain_db is not None:
         photo.audio_gain_db = min(max(float(body.audio_gain_db), -60.0), 10.0)
-    if body.layers is not None:
-        photo.layers.clear()
-        session.flush()
-        for index, layer in enumerate(body.layers):
-            if layer.kind not in {"rect", "text"}:
-                raise HTTPException(status_code=400, detail="Layer kind must be rect or text")
-            photo.layers.append(
-                Layer(
-                    sort_order=index,
-                    kind=layer.kind,
-                    text=layer.text,
-                    color=layer.color,
-                    opacity=layer.opacity,
-                    x=layer.x,
-                    y=layer.y,
-                    w=layer.w,
-                    h=layer.h,
-                    font_size=max(float(layer.font_size), 0.01),
-                    font=layer.font if known_font(layer.font) else "dejavu-sans",
-                    bold=bool(layer.bold),
-                    italic=bool(layer.italic),
-                    align=layer.align if layer.align in {"left", "center", "right"} else "left",
-                    radius=min(max(float(layer.radius), 0.0), 0.5),
-                    rotation=min(max(float(layer.rotation), 0.0), 360.0),
-                    depth=min(max(layer.depth, 0.0), 1.0),
-                    blend=layer.blend,
-                    sliced=bool(layer.sliced),
-                    enabled=layer.enabled,
-                )
-            )
     if body.playlist_ids is not None:
         _assign_playlists(session, photo, body.playlist_ids)
     refresh_hash(photo)
@@ -518,7 +522,11 @@ def apply_photo_audio(
 
 
 @router.post("/{photo_id}/render")
-def render_photo(photo_id: int, session: Session = Depends(require_auth)) -> dict:
+def render_photo(
+    photo_id: int,
+    body: RenderBody | None = None,
+    session: Session = Depends(require_auth),
+) -> dict:
     photo = _photo(session, photo_id)
     if photo.media_type == "video":
         if photo.depth_status == "failed":
@@ -526,7 +534,8 @@ def render_photo(photo_id: int, session: Session = Depends(require_auth)) -> dic
         _stop_video_renders(session, photo)
         _reset_video(photo)
         photo.video_status = "rendering"
-        job = enqueue(session, "video", photo_id=photo.id, message="Queued")
+        device_id = body.device_id if body and body.device_id else None
+        job = enqueue(session, "video", photo_id=photo.id, device_id=device_id, message="Queued")
         return {"job_id": job.id}
     if photo.media_type != "quilt" and photo.depth_status != "done":
         from app.models import Job
@@ -580,7 +589,10 @@ def push_photo(photo_id: int, session: Session = Depends(require_auth)) -> dict:
 def display_photo(photo_id: int, body: SyncBody, session: Session = Depends(require_auth)) -> dict:
     photo = _photo(session, photo_id)
     frame = body.as_photo and photo.media_type == "video"
-    if frame:
+    if body.deck_only:
+        if not frame and not photo.quilt_path:
+            raise HTTPException(status_code=409, detail="Save the photo before sending it")
+    elif frame:
         portrait = Path(photo.portrait_path or "")
         depth = Path(photo.depth_path or "")
         if photo.depth_status != "done" or not portrait.is_file() or not depth.is_file():
@@ -593,7 +605,8 @@ def display_photo(photo_id: int, body: SyncBody, session: Session = Depends(requ
         photo_id=photo.id,
         device_id=body.device_id,
         force=body.sync_display,
-        skip_deck=not body.sync_display,
+        skip_deck=not body.sync_display and not body.deck_only,
+        deck_only=body.deck_only,
         as_photo=frame,
         message="Queued",
     )
@@ -625,6 +638,182 @@ def quilt_tile(photo_id: int, session: Session = Depends(require_auth)):
     buffer = io.BytesIO()
     tile.save(buffer, format="JPEG", quality=85)
     return Response(buffer.getvalue(), media_type="image/jpeg")
+
+
+_LAYER_IMAGE_LIMIT = 20 * 1024 * 1024
+
+
+@router.post("/{photo_id}/layer-images")
+async def upload_layer_image(
+    photo_id: int,
+    file: UploadFile = File(...),
+    session: Session = Depends(require_auth),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    photo = _photo(session, photo_id)
+    try:
+        raw = await _read_limited(file, _LAYER_IMAGE_LIMIT)
+    except HTTPException as exc:
+        if exc.status_code == 413:
+            raise HTTPException(status_code=413, detail="An image layer must be 20 MB or smaller") from exc
+        raise
+    if not raw:
+        raise HTTPException(status_code=400, detail="Choose a JPEG or PNG")
+    try:
+        asset, stored, width, height = _stored_layer_image(raw)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Choose a JPEG or PNG") from exc
+    folder = photo_dir(settings, photo.id) / "layers"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / asset).write_bytes(stored)
+    return {
+        "asset": asset,
+        "width": width,
+        "height": height,
+        "image_url": f"/api/photos/{photo.id}/layer-images/{asset}",
+    }
+
+
+def _stored_layer_image(raw: bytes) -> tuple[str, bytes, int, int]:
+    from PIL import Image, ImageOps
+
+    with Image.open(io.BytesIO(raw)) as source:
+        fmt = (source.format or "").upper()
+        if fmt not in {"JPEG", "PNG"}:
+            raise HTTPException(status_code=400, detail="Choose a JPEG or PNG")
+        image = ImageOps.exif_transpose(source)
+        if image is None:
+            raise HTTPException(status_code=400, detail="Choose a JPEG or PNG")
+        if image.width > 8000 or image.height > 8000 or image.width < 1 or image.height < 1:
+            raise HTTPException(status_code=400, detail="That image is too large")
+        buffer = io.BytesIO()
+        if fmt == "PNG":
+            image.convert("RGBA").save(buffer, format="PNG")
+            ext = "png"
+        else:
+            image.convert("RGB").save(buffer, format="JPEG", quality=95)
+            ext = "jpg"
+        stored = buffer.getvalue()
+        width, height = image.size
+    asset = f"{sha256_bytes(stored)[:16]}.{ext}"
+    return asset, stored, width, height
+
+
+@router.get("/{photo_id}/layer-images/{asset}")
+def read_layer_image(
+    photo_id: int,
+    asset: str,
+    session: Session = Depends(require_auth),
+    settings: Settings = Depends(get_settings),
+):
+    _photo(session, photo_id)
+    if not ASSET_NAME.fullmatch(asset):
+        raise HTTPException(status_code=404, detail="Image is missing")
+    path = photo_dir(settings, photo_id) / "layers" / asset
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Image is missing")
+    return FileResponse(path, media_type="image/png" if asset.endswith(".png") else "image/jpeg")
+
+
+def _replace_layers(photo: Photo, layers: list[LayerIn], settings: Settings) -> list[Layer]:
+    """Keep a layer's id when the editor sends it back, so keyframes still point at it."""
+
+    existing = {layer.id: layer for layer in photo.layers}
+    ordered: list[Layer] = []
+    folder = photo_dir(settings, photo.id) / "layers"
+    for index, layer in enumerate(layers):
+        if layer.kind not in {"rect", "text", "image"}:
+            raise HTTPException(status_code=400, detail="Layer kind must be rect, text, or image")
+        row = existing.get(layer.id) if layer.id else None
+        if row is None or row in ordered:
+            row = Layer()
+            photo.layers.append(row)
+        row.sort_order = index
+        row.kind = layer.kind
+        row.text = layer.text
+        row.color = layer.color
+        row.opacity = layer.opacity
+        row.x = layer.x
+        row.y = layer.y
+        row.w = layer.w
+        row.h = layer.h
+        row.font_size = max(float(layer.font_size), 0.01)
+        row.font = layer.font if known_font(layer.font) else "dejavu-sans"
+        row.bold = bool(layer.bold)
+        row.italic = bool(layer.italic)
+        row.align = layer.align if layer.align in {"left", "center", "right"} else "left"
+        row.valign = layer.valign if layer.valign in {"top", "middle", "bottom"} else "top"
+        row.radius = min(max(float(layer.radius), 0.0), 0.5)
+        row.rotation = min(max(float(layer.rotation), 0.0), 360.0)
+        row.depth = min(max(layer.depth, 0.0), 1.0)
+        row.thickness = 0.0 if layer.kind == "image" else min(max(float(layer.thickness), 0.0), 1.0)
+        row.blend = layer.blend
+        row.sliced = bool(layer.sliced)
+        row.enabled = layer.enabled
+        row.asset = ""
+        row.fit = ""
+        if layer.kind == "image":
+            asset = layer.asset.strip().lower()
+            if not ASSET_NAME.fullmatch(asset) or not (folder / asset).is_file():
+                raise HTTPException(status_code=400, detail="Choose a JPEG or PNG")
+            row.asset = asset
+            row.fit = "cover" if layer.fit == "cover" else "contain"
+        ordered.append(row)
+    for row in list(photo.layers):
+        if row not in ordered:
+            photo.layers.remove(row)
+    keep = {row.asset for row in ordered if row.asset}
+    if folder.is_dir():
+        for path in folder.iterdir():
+            if path.is_file() and path.name not in keep:
+                path.unlink()
+    return ordered
+
+
+@router.get("/{photo_id}/keyframe-still")
+def keyframe_still(
+    photo_id: int,
+    time: float,
+    part: str = "image",
+    session: Session = Depends(require_auth),
+    settings: Settings = Depends(get_settings),
+):
+    """One source-time picture, then its height map. Other times are left alone."""
+
+    photo = _photo(session, photo_id)
+    if photo.media_type != "video":
+        raise HTTPException(status_code=400, detail="Keyframes are for a video")
+    if part not in {"image", "depth"}:
+        raise HTTPException(status_code=400, detail="Part must be image or depth")
+    if time < 0 or time != time:
+        raise HTTPException(status_code=400, detail="Time must be zero or later")
+    if not photo.source_path or not Path(photo.source_path).is_file():
+        raise HTTPException(status_code=404, detail="Video file is missing")
+    stamp = int(round(float(time) * 1000))
+    folder = photo_dir(settings, photo.id) / "keyframes"
+    folder.mkdir(parents=True, exist_ok=True)
+    image_path = folder / f"{stamp}.jpg"
+    depth_path = folder / f"{stamp}.png"
+    if not image_path.is_file():
+        from app.services.video import VideoError, extract_still
+
+        try:
+            extract_still(settings, Path(photo.source_path), image_path, float(time), int(photo.video_rotation or 0))
+        except VideoError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if part == "image":
+        return FileResponse(image_path)
+    if not depth_path.is_file():
+        from PIL import Image
+
+        from app.services.depth import load_upright_rgb
+        from app.services.jobs import _estimate_view
+
+        rgb, measured = _estimate_view(session, settings, photo, load_upright_rgb(str(image_path)), None)
+        Image.fromarray((measured * 255.0).clip(0, 255).astype("uint8"), mode="L").save(depth_path)
+    return FileResponse(depth_path)
 
 
 @router.get("/{photo_id}/portrait")

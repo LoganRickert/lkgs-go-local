@@ -27,6 +27,8 @@ def _range_start(message: dict) -> int:
 class MeasuredFileResponse(FileResponse):
     """Stream the file and count bytes after each chunk is accepted by the server."""
 
+    chunk_size = 1024 * 1024 * 2
+
     def __init__(self, path: Path, name: str) -> None:
         super().__init__(path)
         self.transfer_name = name

@@ -1,4 +1,7 @@
-"""Draw rectangles and text onto a framed photo and its depth map."""
+"""Draw rectangles, text, and images onto a framed photo and its depth map."""
+
+import re
+from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -6,8 +9,22 @@ from PIL import Image, ImageDraw, ImageFont
 from app.models import Layer
 from app.services.fonts import DEFAULT_FONT, load_font
 
+ASSET_NAME = re.compile(r"^[a-f0-9]{16}\.(jpg|png)$")
 
-def apply_layers(color: np.ndarray, disparity: np.ndarray, layers: list[Layer]) -> tuple[np.ndarray, np.ndarray]:
+
+def layer_dir(photo) -> Path | None:
+    source = getattr(photo, "source_path", None) or getattr(photo, "portrait_path", None)
+    if not source:
+        return None
+    return Path(source).parent / "layers"
+
+
+def apply_layers(
+    color: np.ndarray,
+    disparity: np.ndarray,
+    layers: list[Layer],
+    image_dir: Path | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Composite enabled layers. A higher depth paints in front of a lower one."""
 
     rgb = color.copy()
@@ -18,13 +35,25 @@ def apply_layers(color: np.ndarray, disparity: np.ndarray, layers: list[Layer]) 
     for _, layer in ordered:
         if not layer.enabled:
             continue
+        target = float(np.clip(layer.depth, 0.0, 1.0))
+        if getattr(layer, "kind", "") == "image":
+            rgba = _image_rgba(width, height, layer, image_dir)
+            if rgba is None:
+                continue
+            alpha = rgba[:, :, 3] * float(np.clip(layer.opacity, 0.0, 1.0))
+            alpha = np.where(photo > np.float32(target), np.float32(0), alpha)
+            if float(alpha.max()) <= 0:
+                continue
+            paint = rgba[:, :, :3] * 255.0
+            alpha3 = alpha[:, :, None]
+            rgb = (rgb.astype(np.float32) * (1.0 - alpha3) + paint * alpha3).astype(np.uint8)
+            depth[alpha > 0.5] = target
+            continue
         mask = _mask(width, height, layer)
         if mask is None:
             continue
         alpha = mask.astype(np.float32) * float(np.clip(layer.opacity, 0.0, 1.0))
-        target = float(np.clip(layer.depth, 0.0, 1.0))
-        if layer.sliced:
-            alpha = np.where(photo > np.float32(target), np.float32(0), alpha)
+        alpha = np.where(photo > np.float32(target), np.float32(0), alpha)
         if float(alpha.max()) <= 0:
             continue
         paint = _color(layer.color, rgb.shape)
@@ -32,6 +61,183 @@ def apply_layers(color: np.ndarray, disparity: np.ndarray, layers: list[Layer]) 
         rgb = (rgb.astype(np.float32) * (1.0 - alpha3) + paint * alpha3).astype(np.uint8)
         depth[alpha > 0.5] = target
     return rgb, depth.astype(np.float32)
+
+
+def paint_layers_on_views(
+    views: list[np.ndarray],
+    depth: np.ndarray,
+    layers: list[Layer],
+    focus: float,
+    depth_scale: float,
+    ease: float = 0.0,
+    image_dir: Path | None = None,
+) -> list[np.ndarray]:
+    """Draw layers onto finished views. Text and boxes show a side. Images stay flat."""
+
+    if not views or not layers:
+        return views
+    height, width = views[0].shape[:2]
+    photo = np.asarray(depth, np.float32)
+    if photo.shape[:2] != (height, width):
+        photo = np.zeros((height, width), np.float32)
+    prepared = []
+    ordered = sorted(enumerate(layers), key=lambda item: (float(item[1].depth), item[0]))
+    for _, layer in ordered:
+        if not layer.enabled:
+            continue
+        paint = _prepare_paint(width, height, layer, photo, image_dir)
+        if paint is not None:
+            prepared.append(paint)
+    if not prepared:
+        return views
+    betas = np.linspace(-1.0, 1.0, len(views), dtype=np.float32)
+    painted = []
+    for beta, view in zip(betas, views):
+        canvas = view.astype(np.float32)
+        for alpha, color, layer_depth, thickness in prepared:
+            canvas = _extrude(canvas, alpha, color, layer_depth, thickness, float(beta), focus, depth_scale, ease)
+        painted.append(np.clip(canvas, 0, 255).astype(np.uint8))
+    return painted
+
+
+def _prepare_paint(
+    width: int,
+    height: int,
+    layer: Layer,
+    photo: np.ndarray,
+    image_dir: Path | None,
+) -> tuple[np.ndarray, np.ndarray, float, float] | None:
+    target = float(np.clip(layer.depth, 0.0, 1.0))
+    opacity = float(np.clip(layer.opacity, 0.0, 1.0))
+    kind = getattr(layer, "kind", "") or ""
+    thickness = 0.0 if kind == "image" else float(np.clip(getattr(layer, "thickness", 0) or 0, 0.0, 1.0))
+    if kind == "image":
+        rgba = _image_rgba(width, height, layer, image_dir)
+        if rgba is None:
+            return None
+        alpha = rgba[:, :, 3] * np.float32(opacity)
+        color = rgba[:, :, :3] * np.float32(255.0)
+    else:
+        mask = _mask(width, height, layer)
+        if mask is None:
+            return None
+        alpha = mask.astype(np.float32) * np.float32(opacity)
+        color = _color(layer.color, (height, width, 3))
+    alpha = np.where(photo > np.float32(target), np.float32(0), alpha)
+    if float(alpha.max()) <= 0:
+        return None
+    return alpha.astype(np.float32), color.astype(np.float32), target, thickness
+
+
+def _extrude(
+    canvas: np.ndarray,
+    alpha: np.ndarray,
+    color: np.ndarray,
+    layer_depth: float,
+    thickness: float,
+    beta: float,
+    focus: float,
+    depth_scale: float,
+    ease: float,
+) -> np.ndarray:
+    front = _layer_disparity(layer_depth, focus, depth_scale, ease) * beta
+    back_depth = min(max(layer_depth - thickness, 0.0), 1.0)
+    back = _layer_disparity(back_depth, focus, depth_scale, ease) * beta
+    front_shift = int(np.rint(front))
+    back_shift = int(np.rint(back))
+    if thickness > 0 and front_shift != back_shift:
+        side = _smear(alpha, back_shift, front_shift)
+        canvas = _over(canvas, color * np.float32(0.55), side)
+    face = _shift_plane(alpha, front_shift)
+    paint = color if color.ndim == 1 else _shift_plane(color, front_shift)
+    return _over(canvas, paint, face)
+
+
+def _layer_disparity(depth: float, focus: float, depth_scale: float, ease: float) -> float:
+    from app.services.quilt import shape_disparity
+
+    return float(shape_disparity(np.float32(depth), focus, depth_scale, ease))
+
+
+def _shift_plane(plane: np.ndarray, delta: int) -> np.ndarray:
+    """Move columns left by delta. A positive delta matches the photo warp."""
+
+    out = np.zeros_like(plane)
+    width = plane.shape[1]
+    if delta >= width or delta <= -width:
+        return out
+    if delta >= 0:
+        out[:, : width - delta] = plane[:, delta:]
+    else:
+        out[:, -delta:] = plane[:, : width + delta]
+    return out
+
+
+def _smear(alpha: np.ndarray, start: int, end: int) -> np.ndarray:
+    side = np.zeros_like(alpha)
+    low, high = (start, end) if start <= end else (end, start)
+    for delta in range(low, high + 1):
+        side = np.maximum(side, _shift_plane(alpha, delta))
+    return side
+
+
+def _over(dst: np.ndarray, color: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    cover = np.clip(alpha, 0.0, 1.0)[:, :, None]
+    paint = np.asarray(color, np.float32)
+    if paint.ndim == 1:
+        paint = paint.reshape(1, 1, 3)
+    return dst * (1.0 - cover) + paint * cover
+
+
+def _image_rgba(width: int, height: int, layer: Layer, image_dir: Path | None) -> np.ndarray | None:
+    name = str(getattr(layer, "asset", "") or "")
+    if image_dir is None or not ASSET_NAME.fullmatch(name):
+        return None
+    path = image_dir / name
+    if not path.is_file():
+        return None
+    try:
+        with Image.open(path) as source:
+            image = source.convert("RGBA")
+    except (OSError, ValueError):
+        return None
+    x0 = int(round(layer.x * width))
+    y0 = int(round(layer.y * height))
+    x1 = int(round((layer.x + layer.w) * width))
+    y1 = int(round((layer.y + layer.h) * height))
+    box_w = x1 - x0
+    box_h = y1 - y0
+    if box_w < 1 or box_h < 1 or image.width < 1 or image.height < 1:
+        return None
+    fitted = _fit_image(image, box_w, box_h, getattr(layer, "fit", None) or "contain")
+    placed = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    left = x0 + (box_w - fitted.width) // 2
+    top = y0 + (box_h - fitted.height) // 2
+    placed.paste(fitted, (left, top), fitted)
+    curve = float(getattr(layer, "radius", 0) or 0)
+    curve = min(max(curve, 0.0), 0.5) * min(box_w, box_h)
+    if curve > 0:
+        mask = Image.new("L", (width, height), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((x0, y0, x1, y1), radius=curve, fill=255)
+        alpha = np.asarray(placed.getchannel("A"), dtype=np.float32)
+        alpha *= np.asarray(mask, dtype=np.float32) / 255.0
+        placed.putalpha(Image.fromarray(np.clip(alpha, 0, 255).astype(np.uint8), mode="L"))
+    degrees = float(getattr(layer, "rotation", 0) or 0) % 360.0
+    if degrees != 0:
+        placed = placed.rotate(-degrees, resample=Image.Resampling.BILINEAR, center=((x0 + x1) / 2, (y0 + y1) / 2))
+    return np.asarray(placed, dtype=np.float32) / 255.0
+
+
+def _fit_image(image: Image.Image, box_w: int, box_h: int, fit: str) -> Image.Image:
+    scale_w = box_w / image.width
+    scale_h = box_h / image.height
+    scale = max(scale_w, scale_h) if fit == "cover" else min(scale_w, scale_h)
+    resized = image.resize((max(int(round(image.width * scale)), 1), max(int(round(image.height * scale)), 1)), Image.Resampling.LANCZOS)
+    if fit != "cover" or (resized.width == box_w and resized.height == box_h):
+        return resized
+    left = max((resized.width - box_w) // 2, 0)
+    top = max((resized.height - box_h) // 2, 0)
+    return resized.crop((left, top, left + box_w, top + box_h))
 
 
 def _mask(width: int, height: int, layer: Layer) -> np.ndarray | None:
@@ -53,7 +259,17 @@ def _mask(width: int, height: int, layer: Layer) -> np.ndarray | None:
             bool(getattr(layer, "bold", False)),
             bool(getattr(layer, "italic", False)),
         )
-        _draw_text(draw, layer.text, font, x0, y0, x1 - x0, y1 - y0, getattr(layer, "align", None) or "left")
+        _draw_text(
+            draw,
+            layer.text,
+            font,
+            x0,
+            y0,
+            x1 - x0,
+            y1 - y0,
+            getattr(layer, "align", None) or "left",
+            getattr(layer, "valign", None) or "top",
+        )
     else:
         curve = float(getattr(layer, "radius", 0) or 0)
         curve = min(max(curve, 0.0), 0.5) * min(x1 - x0, y1 - y0)
@@ -77,11 +293,28 @@ def _mask(width: int, height: int, layer: Layer) -> np.ndarray | None:
     return np.asarray(turned, dtype=np.float32) / 255.0
 
 
-def _draw_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, x: int, y: int, box_w: int, box_h: int, align: str) -> None:
+def _draw_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.ImageFont,
+    x: int,
+    y: int,
+    box_w: int,
+    box_h: int,
+    align: str,
+    valign: str,
+) -> None:
     lines = _wrap(text, font, box_w)
     line_h = max(int(round((font.size if hasattr(font, "size") else 12) * 1.25)), 1)
+    block = len(lines) * line_h
+    if valign == "middle":
+        offset = (box_h - block) / 2
+    elif valign == "bottom":
+        offset = box_h - block
+    else:
+        offset = 0
     for index, line in enumerate(lines):
-        top = y + index * line_h
+        top = y + offset + index * line_h
         if top >= y + box_h and index > 0:
             break
         width = float(font.getlength(line)) if hasattr(font, "getlength") else box_w

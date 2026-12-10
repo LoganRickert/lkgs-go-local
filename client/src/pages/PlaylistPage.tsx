@@ -14,6 +14,34 @@ type PlaybackDraft = {
   name: string;
 };
 
+type PlaylistSize = {
+  bytes: number;
+  photos: number;
+  videos: number;
+  missing: number;
+};
+
+function fileSize(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${bytes} B`;
+}
+
+function sizeText(size: PlaylistSize): string {
+  const amount = fileSize(size.bytes);
+  if (size.missing <= 0) return amount;
+  const pending = size.missing === 1 ? "1 item is not rendered" : `${size.missing} items are not rendered`;
+  return `${amount}. ${pending}.`;
+}
+
+function samePhotos(left: PlaylistItem[], right: PlaylistItem[]): boolean {
+  if (left.length !== right.length) return false;
+  const a = left.map((item) => item.photo_id).sort((x, y) => x - y);
+  const b = right.map((item) => item.photo_id).sort((x, y) => x - y);
+  return a.every((photoId, index) => photoId === b[index]);
+}
+
 export function PlaylistPage() {
   const params = useParams();
   const navigate = useNavigate();
@@ -31,9 +59,12 @@ export function PlaylistPage() {
   const [phase, setPhase] = useState("");
   const [sendProgress, setSendProgress] = useState<{ sent: number; total: number } | null>(null);
   const [sendError, setSendError] = useState("");
+  const [storage, setStorage] = useState<PlaylistSize | null>(null);
+  const [storageState, setStorageState] = useState<"checking" | "ready" | "failed">("checking");
   const playbackDialog = useRef<HTMLDialogElement>(null);
   const photosDialog = useRef<HTMLDialogElement>(null);
   const alive = useRef(true);
+  const sizeToken = useRef(0);
   const cancelSend = useRef(false);
   const setStatus = useStatus();
 
@@ -48,8 +79,22 @@ export function PlaylistPage() {
     api.playlist(id).then(setPlaylist).catch((reason: Error) => setStatus(reason.message));
   }
 
+  function loadSize() {
+    const token = ++sizeToken.current;
+    setStorageState("checking");
+    api.playlistSize(id).then((size) => {
+      if (token !== sizeToken.current) return;
+      setStorage(size);
+      setStorageState("ready");
+    }).catch(() => {
+      if (token !== sizeToken.current) return;
+      setStorageState("failed");
+    });
+  }
+
   useEffect(() => {
     load();
+    loadSize();
     api.devices().then((rows) => {
       setDevices(rows);
       if (rows[0]) setDeviceId(rows[0].id);
@@ -106,6 +151,7 @@ export function PlaylistPage() {
       setPicked([]);
       photosDialog.current?.close();
       setStatus("Photos added");
+      loadSize();
     }).catch((reason: Error) => {
       setError(reason.message);
       setStatus(reason.message);
@@ -113,6 +159,7 @@ export function PlaylistPage() {
   }
 
   function saveItems(next: PlaylistItem[]) {
+    const membershipChanged = !samePhotos(items, next);
     setPlaylist({ ...playlist!, items: next, count: next.length });
     api.setItems(
       id,
@@ -122,7 +169,10 @@ export function PlaylistPage() {
         transition: item.transition,
         transition_duration_ms: item.transition_duration_ms,
       })),
-    ).then(setPlaylist).catch((reason: Error) => setStatus(reason.message));
+    ).then((saved) => {
+      setPlaylist(saved);
+      if (membershipChanged) loadSize();
+    }).catch((reason: Error) => setStatus(reason.message));
   }
 
   async function publishPlaylist(mode: "play" | "sync" | "shuffle") {
@@ -175,10 +225,16 @@ export function PlaylistPage() {
                 {devices.map((device) => <option key={device.id} value={device.id}>{device.label}</option>)}
               </select>
             </label>
+            <p className="label-row">
+              <span id="playlist-size-label">Playlist Size</span>
+              <span className="muted" role="status" aria-labelledby="playlist-size-label">
+                {storageState === "failed" && !storage ? "Unavailable" : storage ? sizeText(storage) : "Checking"}
+              </span>
+            </p>
             <div className="actions">
               <button type="button" onClick={() => publishPlaylist("play")} disabled={sending !== ""}>Play Playlist</button>
+              <button type="button" onClick={() => publishPlaylist("shuffle")} disabled={sending !== ""}>Play Shuffle</button>
               <button type="button" className="secondary" onClick={() => publishPlaylist("sync")} disabled={sending !== ""}>Sync Playlist</button>
-              <button type="button" className="secondary" onClick={() => publishPlaylist("shuffle")} disabled={sending !== ""}>Send Shuffle</button>
             </div>
             {(sending || phase) && !sendError && (
               <div className="working-stack">

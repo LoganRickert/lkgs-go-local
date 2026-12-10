@@ -151,7 +151,10 @@ def complete_upload(
         video_rotation=rotation,
         stereo_pack=layout,
         stereo_eye=order,
+        depth_interpolate=False,
         depth_stride=default_depth_stride(int(get_value(session, "video_fps"))),
+        depth_ease=float(get_value(session, "default_video_depth_ease")),
+        unique_on_device=bool(get_value(session, "default_unique_on_device")),
     )
     session.add(photo)
     session.flush()

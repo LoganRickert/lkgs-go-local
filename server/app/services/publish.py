@@ -40,6 +40,7 @@ class Transfer:
     sent: int = 0
     started: bool = False
     done: bool = False
+    mark: float = 0.0
 
 
 TRANSFERS: dict[str, Transfer] = {}
@@ -73,6 +74,8 @@ def advance_transfer(name: str, sent: int, complete: bool) -> None:
             current.done = complete
             return
         current.sent = min(max(current.sent, int(sent)), current.total)
+        if current.sent > 0 and current.mark <= 0:
+            current.mark = time.monotonic()
         if complete or current.sent >= current.total:
             current.sent = current.total
             current.done = True
@@ -83,7 +86,7 @@ def transfer_state(name: str) -> Transfer | None:
         current = TRANSFERS.get(name)
         if current is None:
             return None
-        return Transfer(total=current.total, sent=current.sent, started=current.started, done=current.done)
+        return Transfer(total=current.total, sent=current.sent, started=current.started, done=current.done, mark=current.mark)
 
 
 def bind_transfer(job_id: int, name: str) -> None:
@@ -94,6 +97,31 @@ def bind_transfer(job_id: int, name: str) -> None:
 def unbind_transfer(job_id: int) -> None:
     with _lock:
         _JOBS.pop(job_id, None)
+
+
+def download_message(label: str, sent: int, total: int, started: float, now: float) -> str:
+    """Percent sent, plus a remaining estimate once bytes have been moving for a second."""
+
+    percent = min(100, int(sent * 100 / total)) if total > 0 else 0
+    text = f"{label}, {percent}%"
+    remaining = _transfer_remaining(sent, total, started, now)
+    if remaining is None:
+        return text
+    from app.services.jobs import _remaining_label
+
+    return f"{text}, {_remaining_label(remaining)} left"
+
+
+def _transfer_remaining(sent: int, total: int, started: float, now: float) -> float | None:
+    if sent <= 0 or total <= sent or started <= 0:
+        return None
+    elapsed = now - started
+    if elapsed < 1:
+        return None
+    rate = sent / elapsed
+    if rate <= 0:
+        return None
+    return (total - sent) / rate
 
 
 def transfer_progress(job_id: int) -> tuple[int, int] | None:
@@ -122,7 +150,8 @@ def wait_for_fetch(
     start_deadline = time.monotonic() + timeout
     last_sent = -1
     last_change = time.monotonic()
-    last_bucket = -1
+    last_note = ""
+    last_write = 0.0
     try:
         while True:
             if session is not None and job is not None:
@@ -137,11 +166,11 @@ def wait_for_fetch(
                     last_sent = current.sent
                     last_change = now
                 if job is not None and session is not None and current.total > 0:
-                    percent = min(100, int(current.sent * 100 / current.total))
-                    bucket = percent if percent in {0, 100} else percent // 5 * 5
-                    if bucket != last_bucket:
-                        last_bucket = bucket
-                        job.message = f"{label}, {percent}%"
+                    note = download_message(label, current.sent, current.total, current.mark, now)
+                    if note != last_note and (now - last_write >= 1 or current.sent >= current.total):
+                        last_note = note
+                        last_write = now
+                        job.message = note
                         session.commit()
                 if current.done:
                     return True
@@ -168,7 +197,13 @@ def _stop_if_cancelled(session: Session, job: Job) -> None:
 
     from app.services.jobs import JobCancelled
 
-    status = session.execute(text("SELECT status FROM jobs WHERE id = :id"), {"id": job.id}).scalar()
+    job_id = job.id
+    # A flushed device file is not "dirty", and a rollback would drop it. Save that work,
+    # then end the read so a long download does not hold a transaction open.
+    if session.in_transaction():
+        session.commit()
+    status = session.execute(text("SELECT status FROM jobs WHERE id = :id"), {"id": job_id}).scalar()
+    session.rollback()
     if status == "cancelled":
         raise JobCancelled()
 
@@ -231,6 +266,39 @@ def queue_photo_updates(session: Session, photo: Photo) -> list[Job]:
     return jobs
 
 
+def publish_pin(session: Session, settings: Settings, job: Job) -> None:
+    """Upload currentlyPlaying.json and nothing else."""
+
+    device = session.get(Device, job.device_id)
+    if device is None:
+        raise RuntimeError("device is missing")
+    document = toolkit_document(DECK_ON_DEVICE, "Go Playlist")
+    _write_json(settings.publish_dir / TOOLKIT_NAME, document)
+    advertise = _advertise(session, settings, device.ip)
+    client = GoClient(device.ip, timeout=8.0)
+    _stop_if_cancelled(session, job)
+    job.message = f"Sending {TOOLKIT_NAME}"
+    session.commit()
+    url = f"http://{advertise}:{settings.port}/media/{TOOLKIT_NAME}"
+    clear_fetch(TOOLKIT_NAME)
+    reply = client.getm(url)
+    _log(session, device.id, "getm", {"name": TOOLKIT_NAME, "ack": reply.ack, "ok": reply.ok})
+    if not reply.ok:
+        raise ProtocolError(f"the Go rejected {TOOLKIT_NAME} (ack {reply.ack})")
+    _fetch_or_fail(session, job, TOOLKIT_NAME, url)
+    record = _lookup_file(session, device.id, TOOLKIT_NAME)
+    record.settings_hash = _digest(document)
+    record.photo_id = None
+    record.uploaded_at = datetime.now(timezone.utc)
+    job.message = "Waiting for the player to restart"
+    session.commit()
+    _pause(session, job, PLAYER_RESTART_SECONDS)
+    _wait_ready(client)
+    _stop_if_cancelled(session, job)
+    job.message = "currentlyPlaying is on the device"
+    session.commit()
+
+
 def publish_playlist(session: Session, settings: Settings, job: Job) -> None:
     device = session.get(Device, job.device_id)
     playlist = session.get(Playlist, job.playlist_id)
@@ -257,15 +325,25 @@ def publish_playlist(session: Session, settings: Settings, job: Job) -> None:
             raise RuntimeError(f"photo {item.photo_id} has no quilt yet")
         if photo.media_type == "video":
             video_bytes += Path(photo.quilt_path).stat().st_size
-        basename, photo_number, video_number = _item_basename(photo, photo_number, video_number)
+        basename, photo_number, video_number = _item_basename(photo, photo_number, video_number, session)
         keep.add(basename)
         record = _lookup_file(session, device.id, basename)
         digest = _deploy_hash(photo, device.orientation == "upside_down")
-        changed = (
+        # The quilt file is what the Go plays. Saving a video does not replace
+        # that file, so Play does not upload it again and does not render it.
+        # Sync resends the display_ files. A unique name already on this device stays there.
+        already_unique = (
+            job.force
+            and photo.unique_on_device
+            and record.uploaded_at is not None
+            and record.photo_id == photo.id
+        )
+        changed = not already_unique and (
             job.force
             or record.uploaded_at is None
             or record.photo_id != photo.id
-            or record.settings_hash != digest
+            or _turn_changed(photo, record, device.orientation == "upside_down")
+            or _rendered_since(photo, record.uploaded_at)
         )
         if changed:
             _place(settings, photo.quilt_path, basename, upside_down=device.orientation == "upside_down")
@@ -287,7 +365,8 @@ def publish_playlist(session: Session, settings: Settings, job: Job) -> None:
         for name in _queue_stubs(session, settings, device, keep)
     ]
     showing = device.last_playlist_id == playlist.id and device.solo_photo_id is None
-    # A save of one photo uploads that image only. Play and Sync decide the deck and pin.
+    # A save of one photo uploads that image only. Play and Sync decide the deck.
+    # currentlyPlaying.json is a separate button on the device page.
     if not job.skip_deck:
         deck = deck_document(cards)
         deck_hash = _digest(deck)
@@ -295,13 +374,6 @@ def publish_playlist(session: Session, settings: Settings, job: Job) -> None:
         if job.force or not showing or deck_row.uploaded_at is None or deck_row.settings_hash != deck_hash:
             _write_json(settings.publish_dir / DECK_NAME, deck)
             uploads.append((DECK_NAME, deck_row, deck_hash, None))
-        toolkit = toolkit_document(DECK_ON_DEVICE, playlist.name)
-        toolkit_hash = _digest(toolkit)
-        toolkit_row = _lookup_file(session, device.id, TOOLKIT_NAME)
-        # Leave the pin alone while this playlist is already showing. Sync sends it again.
-        if job.force or not showing:
-            _write_json(settings.publish_dir / TOOLKIT_NAME, toolkit)
-            uploads.append((TOOLKIT_NAME, toolkit_row, toolkit_hash, None))
     # Blank leftover videos after the deck, so the player switches before that upload.
     uploads.extend(stubs)
     if not uploads:
@@ -345,7 +417,12 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
     if device is None or photo is None:
         raise RuntimeError("device or photo is missing")
     frame = bool(getattr(job, "as_photo", False)) and photo.media_type == "video"
-    if frame:
+    deck_only = bool(getattr(job, "deck_only", False))
+    if deck_only:
+        basename = _pointed_basename(session, photo, frame)
+        names = []
+        stubs: list[str] = []
+    elif frame:
         portrait = Path(photo.portrait_path or "")
         depth = Path(photo.depth_path or "")
         if photo.depth_status != "done" or not portrait.is_file() or not depth.is_file():
@@ -360,9 +437,10 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
             raise RuntimeError("save the photo before displaying it")
         source = photo.quilt_path
         basename = _solo_basename(session, photo, still=False)
-    _place(settings, source, basename, upside_down=device.orientation == "upside_down")
-    names = [basename]
-    stubs = _queue_stubs(session, settings, device, {basename})
+    if not deck_only:
+        _place(settings, source, basename, upside_down=device.orientation == "upside_down")
+        names = [basename]
+        stubs = _queue_stubs(session, settings, device, {basename})
     already_showing = device.last_playlist_id is None and device.solo_photo_id == photo.id
     on_deck = session.scalar(
         select(DeviceFile.id).where(
@@ -381,12 +459,11 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
     # A pulled frame is a still. The player weaves display_....jpg, so it does
     # not need the video reload.
     reload_video = photo.media_type == "video" and not frame
-    if not job.skip_deck and (job.force or not already_showing or on_deck is None or reload_video):
+    if deck_only or (not job.skip_deck and (job.force or not already_showing or on_deck is None or reload_video)):
         hold = 60000 if frame else _card_duration(photo, None, 60000)
         kind = "Graphic" if frame or photo.media_type != "video" else "AudioVideo"
         _write_json(settings.publish_dir / DECK_NAME, deck_document([card(basename, hold, kind=kind)]))
-        _write_json(settings.publish_dir / TOOLKIT_NAME, toolkit_document())
-        names.extend([DECK_NAME, TOOLKIT_NAME])
+        names.append(DECK_NAME)
     names.extend(stubs)
     advertise = _advertise(session, settings, device.ip)
     client = GoClient(device.ip, timeout=8.0)
@@ -413,12 +490,18 @@ def publish_single(session: Session, settings: Settings, job: Job) -> None:
         _pause(session, job, PLAYER_RESTART_SECONDS)
         _wait_ready(client)
         _stop_if_cancelled(session, job)
-    record = _file_row(session, device.id, photo, basename)
-    record.settings_hash = _deploy_hash(photo, device.orientation == "upside_down", still=frame)
-    record.uploaded_at = datetime.now(timezone.utc)
+    if not deck_only:
+        record = _file_row(session, device.id, photo, basename)
+        record.settings_hash = _deploy_hash(photo, device.orientation == "upside_down", still=frame)
+        record.uploaded_at = datetime.now(timezone.utc)
     device.last_playlist_id = None
     device.solo_photo_id = photo.id
-    job.message = "Photo is on the device" if frame or photo.media_type != "video" else "Video is on the device"
+    if deck_only:
+        job.message = "Playlist is on the device"
+    elif frame or photo.media_type != "video":
+        job.message = "Photo is on the device"
+    else:
+        job.message = "Video is on the device"
     session.commit()
 
 
@@ -460,6 +543,18 @@ def publish_photo(session: Session, settings: Settings, job: Job) -> None:
     session.commit()
 
 
+def _pointed_basename(session: Session, photo: Photo, frame: bool) -> str:
+    """The file a deck-only send names. The media itself is not uploaded."""
+
+    if frame:
+        if photo.unique_on_device:
+            return ensure_basename(session, photo, ".jpg", _weave_marker(photo))
+        return f"{apply_quilt_marker('display', _weave_marker(photo))}.jpg"
+    if not photo.quilt_path:
+        raise RuntimeError("save the photo before displaying it")
+    return _solo_basename(session, photo, still=False)
+
+
 def _solo_basename(session: Session, photo: Photo, *, still: bool, sidecar: Path | None = None) -> str:
     """Sync Photo and Sync Video. Unique Name keeps one file. Otherwise one display file is reused."""
 
@@ -489,7 +584,7 @@ def _still_basename(sidecar: Path) -> str:
 
 
 def _deck_group(photo: Photo) -> str:
-    """Tag that Send Shuffle spaces apart. A photo with no tag stands alone."""
+    """Tag that Play Shuffle spaces apart. A photo with no tag stands alone."""
 
     from app.services.library_store import parse_tags
 
@@ -499,17 +594,29 @@ def _deck_group(photo: Photo) -> str:
     return f"item-{photo.id}"
 
 
-def _item_basename(photo: Photo, photo_number: int, video_number: int) -> tuple[str, int, int]:
-    """Photos and videos each keep their own counter. Photos stay display_001."""
+def _item_basename(
+    photo: Photo,
+    photo_number: int,
+    video_number: int,
+    session: Session | None = None,
+) -> tuple[str, int, int]:
+    """Photos and videos each keep their own counter. A unique name stays on its own file."""
 
     suffix = Path(photo.quilt_path).suffix.lower() or (".mp4" if photo.media_type == "video" else ".jpg")
+    marker = _weave_marker(photo)
+    if photo.unique_on_device:
+        if session is None:
+            raise RuntimeError("A unique name needs the library session")
+        from app.services.library_store import ensure_basename
+
+        return ensure_basename(session, photo, suffix, marker), photo_number, video_number
     if photo.media_type == "video":
         video_number += 1
         stem = f"display_video_{video_number:02d}"
     else:
         photo_number += 1
         stem = f"display_{photo_number:03d}"
-    return f"{apply_quilt_marker(stem, _weave_marker(photo))}{suffix}", photo_number, video_number
+    return f"{apply_quilt_marker(stem, marker)}{suffix}", photo_number, video_number
 
 
 def _card_duration(photo: Photo, item_ms: int | None, playlist_ms: int) -> int:
@@ -540,8 +647,15 @@ def _encoded_duration_ms(photo: Photo) -> int | None:
     return max(int(round(duration * 1000)), 1)
 
 
+def _unique_stems(session: Session) -> set[str]:
+    """Stems owned by Unique Name on Device. A later photo must not overwrite those files with black."""
+
+    names = session.scalars(select(Photo.device_basename).where(Photo.unique_on_device.is_(True)))
+    return {Path(name).stem for name in names if name}
+
+
 def _queue_stubs(session: Session, settings: Settings, device: Device, keep: set[str]) -> list[str]:
-    """Replace video files this server left on the Go with a one second black video."""
+    """Replace leftover display videos with a one second black video. Unique names stay."""
 
     from app.services.settings_store import get_value
     from app.services.video import VideoError, black_video
@@ -551,10 +665,15 @@ def _queue_stubs(session: Session, settings: Settings, device: Device, keep: set
             select(DeviceFile).where(DeviceFile.device_id == device.id, DeviceFile.uploaded_at.is_not(None))
         )
     )
+    protected = _unique_stems(session)
     stale = [
         row
         for row in rows
-        if "display_video" in row.basename and row.basename.endswith(".mp4") and row.basename not in keep and row.settings_hash != "black"
+        if "display_video" in row.basename
+        and row.basename.endswith(".mp4")
+        and row.basename not in keep
+        and row.settings_hash != "black"
+        and Path(row.basename).stem not in protected
     ]
     if not stale:
         return []
@@ -620,6 +739,27 @@ def _file_row(session: Session, device_id: int, photo: Photo, basename: str) -> 
     else:
         row.photo_id = photo.id
     return row
+
+
+def _turn_changed(photo: Photo, record: DeviceFile, upside_down: bool) -> bool:
+    """A still is rotated at send time. A new render is not required for that."""
+
+    if photo.media_type == "video":
+        return False
+    return str(record.settings_hash or "").endswith(":180") != bool(upside_down)
+
+
+def _rendered_since(photo: Photo, uploaded_at: datetime | None) -> bool:
+    """True when the quilt file was written after this copy was sent."""
+
+    if uploaded_at is None:
+        return True
+    path = Path(photo.quilt_path or "")
+    if not path.is_file():
+        return True
+    revised = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+    sent = uploaded_at if uploaded_at.tzinfo is not None else uploaded_at.replace(tzinfo=timezone.utc)
+    return revised > sent
 
 
 def _deploy_hash(photo: Photo, upside_down: bool, *, still: bool = False) -> str:

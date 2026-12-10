@@ -10,9 +10,7 @@ import math
 import cv2
 import numpy as np
 
-# Fit to Screen starts here, vertically. Zoom narrows it.
-_COVER_VERTICAL = 110.0
-# Fit to Width is a square window of this field. Zoom narrows it.
+# Fit to Width is a square window of this field. Zoom narrows it and grows it onto the tile.
 _WIDTH_FIELD = 100.0
 
 
@@ -50,22 +48,13 @@ def perspective_aim(
     pan_y = float(np.clip(pan_y, -1.0, 1.0))
     frame_w = max(int(frame_width), 1)
     frame_h = max(int(frame_height), 1)
-    if fit_mode == "width":
-        hfov = _zoomed(_WIDTH_FIELD, zoom)
-        view_w = frame_w
-        view_h = min(frame_w, frame_h)
-        dest_y = (frame_h - view_h) / frame_h
-        dest_y = dest_y / 2.0
-        dest_h = view_h / frame_h
-    else:
-        vfov = _zoomed(_COVER_VERTICAL, zoom)
-        aspect = frame_w / frame_h
-        hfov = 2.0 * math.atan(math.tan(vfov / 2.0) * aspect)
-        view_w = frame_w
-        view_h = frame_h
-        dest_y = 0.0
-        dest_h = 1.0
-    hfov = min(hfov, math.radians(160.0))
+    if fit_mode == "cover":
+        zoom *= max(frame_h / frame_w, 1.0)
+    hfov = min(_zoomed(_WIDTH_FIELD, zoom), math.radians(160.0))
+    view_w = max(int(round(min(frame_w, frame_w * zoom))), 1)
+    view_h = max(int(round(min(frame_h, frame_w * zoom))), 1)
+    dest_h = view_h / frame_h
+    dest_y = max(frame_h - view_h, 0) * (pan_y + 1.0) / 2.0 / frame_h
     vfov = 2.0 * math.atan(math.tan(hfov / 2.0) / max(view_w / view_h, 1e-6))
     yaw = pan_x * max(math.pi / 2.0 - hfov / 2.0, 0.0)
     pitch = -pan_y * max(math.pi / 2.0 - vfov / 2.0, 0.0)
@@ -121,10 +110,14 @@ def paint_perspective(
         canvas = np.zeros((frame_height, frame_width + 2 * margin), dtype=image.dtype)
     else:
         canvas = np.zeros((frame_height, frame_width + 2 * margin, image.shape[2]), dtype=image.dtype)
-    dy = min(max(int(round(dest_y * frame_height)), 0), frame_height - 1)
+    dy = min(max(int(round(dest_y * frame_height)), 0), max(frame_height - 1, 0))
+    dx = 0
+    if view_w < frame_width:
+        dx = int(round((frame_width - view_w) * (pan_x + 1.0) / 2.0))
+        dx = min(max(dx, 0), max(frame_width - 1, 0))
     copy_h = min(projected.shape[0], frame_height - dy)
-    copy_w = min(projected.shape[1], canvas.shape[1])
-    canvas[dy : dy + copy_h, :copy_w] = projected[:copy_h, :copy_w]
+    copy_w = min(projected.shape[1], canvas.shape[1] - dx)
+    canvas[dy : dy + copy_h, dx : dx + copy_w] = projected[:copy_h, :copy_w]
     return canvas, margin
 
 

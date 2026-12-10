@@ -28,12 +28,16 @@ export function UploadPage() {
   const [draftName, setDraftName] = useState("");
   const [clips, setClips] = useState<File[]>([]);
   const [fps, setFps] = useState(24);
+  const [videoEnabled, setVideoEnabled] = useState(false);
+  const [phone, setPhone] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const pendingPhotos = useRef<File[]>([]);
 
   useEffect(() => {
     api.playlists().then(setPlaylists).catch((reason: Error) => setStatus(reason.message));
     api.settings().then((settings) => setFps(settings.video_fps)).catch(() => undefined);
+    api.session().then((state) => setVideoEnabled(state.video_enabled)).catch(() => undefined);
+    setPhone(phonePhotoPicker());
   }, [setStatus]);
 
   async function uploadAll(photos: File[], videos: ClipChoice[]) {
@@ -315,6 +319,11 @@ export function UploadPage() {
           <FolderOpen size={18} strokeWidth={1.75} aria-hidden="true" />
           Choose Files
         </button>
+        {videoEnabled && phone && (
+          <p className="muted picker-hint">
+            If adding a video is slow, open the photo picker options and set Format to Current.
+          </p>
+        )}
         <input
           ref={inputRef}
           id="photo-files"
@@ -401,6 +410,12 @@ export function UploadPage() {
       </div>
     </>
   );
+}
+
+function phonePhotoPicker(): boolean {
+  const ua = navigator.userAgent;
+  if (/iPhone|iPad|iPod/.test(ua)) return true;
+  return navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
 }
 
 function isVideo(file: File): boolean {

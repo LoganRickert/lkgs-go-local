@@ -37,7 +37,9 @@ Send one UDP datagram to the broadcast address, port **8059**:
 {"cmd":"DISC","rid":1}
 ```
 
-Wait about two seconds and collect replies. Do not scan the subnet address by address. A reply comes from the device's current IP. The JSON often includes a serial number. Store devices by that serial and update the IP when it changes. An address that never answers a broadcast can still be added by hand and checked with a TCP probe.
+Wait about two seconds and collect replies. Do not scan the subnet address by address. A reply comes from the device's current IP. `msg.val` is the device name, such as `LKG-E10001`. Store devices by that name and update the IP when it changes.
+
+An address that never answers the broadcast can still be added by hand. The server sends the same `DISC` message to that one address. If the name is already in the list, that row gets the new IP and the extra row is removed. Scan sends the same single-address check for each remembered IP the broadcast missed, then a TCP `PSHG` if there is still no name. It does not walk the subnet.
 
 ## Command Port
 

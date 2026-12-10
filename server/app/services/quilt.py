@@ -12,7 +12,7 @@ from app.models import Layer, Photo
 from app.services.decks import preset_layout, quilt_sidecar
 from app.services.framing import frame_placement, paint_frame, resize_to
 from app.services.grade import grade_rgb
-from app.services.layers import apply_layers
+from app.services.layers import layer_dir, paint_layers_on_views
 
 
 def load_rgb(path: str) -> np.ndarray:
@@ -82,12 +82,11 @@ def render_arrays(
         placement,
         tile_width,
         tile_height,
-        _side_margin(photo.focus, photo.depth_scale),
+        _side_margin(photo.focus, photo.depth_scale, getattr(photo, "depth_ease", 0) or 0),
     )
     framed, framed_depth = _roll_frame(framed, framed_depth, _photo_roll(photo), origin, tile_width)
     center = slice(origin, origin + tile_width)
-    framed[:, center], framed_depth[:, center] = apply_layers(framed[:, center], framed_depth[:, center], layers)
-    shaped = (framed_depth.astype(np.float32) - np.float32(photo.focus)) * np.float32(photo.depth_scale)
+    shaped = shape_disparity(framed_depth, photo.focus, photo.depth_scale, getattr(photo, "depth_ease", 0) or 0)
     edge = photo.depth_edge if photo.depth_edge in {"black", "background"} else ""
     jump = 0.18 * abs(float(photo.depth_scale))
     views = [
@@ -100,6 +99,15 @@ def render_arrays(
             jump,
         )
     ]
+    views = paint_layers_on_views(
+        views,
+        framed_depth[:, center],
+        layers,
+        float(photo.focus),
+        float(photo.depth_scale),
+        float(getattr(photo, "depth_ease", 0) or 0),
+        layer_dir(photo),
+    )
     return pack_views(
         views,
         columns=int(layout["columns"]),
@@ -136,11 +144,44 @@ def render_photo(
     return image_path, sidecar_path
 
 
-def _side_margin(focus: float, depth_scale: float) -> int:
+def depth_ease_width(ease: float) -> float:
+    """How wide the steep part of the depth curve is. 0 ease is linear."""
+
+    amount = min(max(float(ease or 0), 0.0), 1.0)
+    return 0.12 + (1.0 - amount) * 2.5
+
+
+def shape_disparity(depth, focus: float, depth_scale: float, ease: float = 0.0):
+    """Pixel shift of one depth map. Ease 0 is (depth - focus) * scale.
+
+    Above 0, a tanh keeps that same slope at the focus and flattens both
+    ends, so a near surface cannot pull the eyes as hard as the subject.
+    The client relief uses the same width.
+    """
+
+    delta = np.asarray(depth, np.float32) - np.float32(focus)
+    scale = np.float32(depth_scale)
+    if float(ease or 0) <= 0:
+        return delta * scale
+    width = np.float32(depth_ease_width(ease))
+    return scale * width * np.tanh(delta / width)
+
+
+def disparity_reach(focus: float, depth_scale: float, ease: float = 0.0) -> float:
+    """Largest shift an outer view can ask for, after easing."""
+
+    far = max(float(focus), 1.0 - float(focus))
+    scale = abs(float(depth_scale))
+    if float(ease or 0) <= 0:
+        return far * scale
+    width = depth_ease_width(ease)
+    return abs(scale * width * math.tanh(far / width))
+
+
+def _side_margin(focus: float, depth_scale: float, ease: float = 0.0) -> int:
     """Pixels a side view can shift. That is as far as extra samples can help."""
 
-    reach = max(float(focus), 1.0 - float(focus)) * abs(float(depth_scale))
-    return int(math.ceil(reach))
+    return int(math.ceil(disparity_reach(focus, depth_scale, ease)))
 
 
 def _oversample_sides(
@@ -458,7 +499,7 @@ def _render_vr180(photo: Photo, layers: list[Layer], layout: dict, color: np.nda
         depth = resize_to(depth, color.shape[1], color.shape[0])
     tile_width = int(layout["tile_width"])
     tile_height = int(layout["tile_height"])
-    margin = _side_margin(photo.focus, photo.depth_scale)
+    margin = _side_margin(photo.focus, photo.depth_scale, getattr(photo, "depth_ease", 0) or 0)
     roll = _photo_roll(photo)
     framed, origin = paint_perspective(
         color, photo.fit_mode, photo.pan_x, photo.pan_y, photo.zoom, tile_width, tile_height, margin, roll
@@ -467,8 +508,7 @@ def _render_vr180(photo: Photo, layers: list[Layer], layout: dict, color: np.nda
         depth, photo.fit_mode, photo.pan_x, photo.pan_y, photo.zoom, tile_width, tile_height, margin, roll
     )
     center = slice(origin, origin + tile_width)
-    framed[:, center], framed_depth[:, center] = apply_layers(framed[:, center], framed_depth[:, center], layers)
-    shaped = (framed_depth.astype(np.float32) - np.float32(photo.focus)) * np.float32(photo.depth_scale)
+    shaped = shape_disparity(framed_depth, photo.focus, photo.depth_scale, getattr(photo, "depth_ease", 0) or 0)
     edge = photo.depth_edge if photo.depth_edge in {"black", "background"} else ""
     jump = 0.18 * abs(float(photo.depth_scale))
     views = [
@@ -481,6 +521,15 @@ def _render_vr180(photo: Photo, layers: list[Layer], layout: dict, color: np.nda
             jump,
         )
     ]
+    views = paint_layers_on_views(
+        views,
+        framed_depth[:, center],
+        layers,
+        float(photo.focus),
+        float(photo.depth_scale),
+        float(getattr(photo, "depth_ease", 0) or 0),
+        layer_dir(photo),
+    )
     return pack_views(
         views,
         columns=int(layout["columns"]),

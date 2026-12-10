@@ -6,7 +6,7 @@ export class AuthError extends Error {
 
 export type Layer = {
   id?: number;
-  kind: "rect" | "text";
+  kind: "rect" | "text" | "image";
   text: string;
   color: string;
   opacity: number;
@@ -19,12 +19,24 @@ export type Layer = {
   bold: boolean;
   italic: boolean;
   align: "left" | "center" | "right";
+  valign: "top" | "middle" | "bottom";
   radius: number;
   rotation: number;
+  asset: string;
+  fit: "contain" | "cover" | "";
+  image_url: string;
   depth: number;
+  thickness: number;
   blend: boolean;
   sliced: boolean;
   enabled: boolean;
+  localKey?: string;
+};
+
+export type Keyframe = {
+  time: number;
+  framing: Record<string, number | string | boolean>;
+  layers: Record<string, Record<string, number | string | boolean>>;
 };
 
 export type Photo = {
@@ -49,6 +61,7 @@ export type Photo = {
   tint: number;
   hue: number;
   depth_scale: number;
+  depth_ease: number;
   depth_edge: "" | "black" | "background";
   stereo_pack: "" | "lr" | "tb";
   stereo_eye: "" | "lr" | "rl";
@@ -65,6 +78,9 @@ export type Photo = {
   source_duration: number;
   video_rotation: number;
   view_roll: number;
+  keyframes_enabled: boolean;
+  keyframe_interval: number;
+  keyframes: Keyframe[];
   audio_gain_db: number;
   video_frame: number;
   video_status: string;
@@ -96,6 +112,7 @@ export type Device = {
   orientation: "normal" | "upside_down";
   solo_photo_title: string | null;
   last_diagnostics_at: string | null;
+  calibration_serial: string | null;
   diagnostics: Record<string, { ok?: boolean; ack?: number; val?: unknown; error?: string }> | null;
   activity?: {
     id: number;
@@ -165,6 +182,9 @@ export type Settings = {
   depth_model: "small" | "base" | "large";
   default_depth: number;
   default_video_depth: number;
+  default_depth_ease: number;
+  default_video_depth_ease: number;
+  default_unique_on_device: boolean;
   video_preset: "4k" | "3k" | "2k" | "1k";
   video_crf: number;
   video_fps: number;
@@ -225,6 +245,15 @@ export const api = {
   reboot: (id: number) => request<{ ok: boolean }>(`/api/devices/${id}/reboot`, { method: "POST", body: JSON.stringify({ confirm: true }) }),
   playback: (id: number, command: string, index = 0) =>
     request(`/api/devices/${id}/playback`, { method: "POST", body: JSON.stringify({ command, index }) }),
+  syncCurrentlyPlaying: (id: number) =>
+    request<{ job_id: number }>(`/api/devices/${id}/currently-playing`, { method: "POST" }),
+  deleteDevice: (id: number) => request<{ ok: boolean }>(`/api/devices/${id}`, { method: "DELETE" }),
+  uploadCalibration: (id: number, file: File) => {
+    const data = new FormData();
+    data.append("file", file);
+    return request<Device>(`/api/devices/${id}/calibration`, { method: "POST", body: data });
+  },
+  deleteCalibration: (id: number) => request<Device>(`/api/devices/${id}/calibration`, { method: "DELETE" }),
   photos: (params: URLSearchParams) => request<Photo[]>(`/api/photos?${params.toString()}`),
   photoPage: async (params: URLSearchParams) => {
     const response = await fetch(`/api/photos?${params.toString()}`, { credentials: "include" });
@@ -236,6 +265,14 @@ export const api = {
   },
   photo: (id: number) => request<Photo>(`/api/photos/${id}`),
   savePhoto: (id: number, body: unknown) => request<Photo>(`/api/photos/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  uploadLayerImage: (id: number, file: File) => {
+    const data = new FormData();
+    data.append("file", file);
+    return request<{ asset: string; width: number; height: number; image_url: string }>(`/api/photos/${id}/layer-images`, {
+      method: "POST",
+      body: data,
+    });
+  },
   deletePhoto: (id: number) => request<{ ok: boolean }>(`/api/photos/${id}`, { method: "DELETE" }),
   uploadPhoto: (file: File, stereo?: { pack: "" | "lr" | "tb"; eye: "" | "lr" | "rl" }, onProgress?: (loaded: number, total: number) => void) =>
     new Promise<Photo>((resolve, reject) => {
@@ -308,7 +345,11 @@ export const api = {
   },
   rotatePhoto: (id: number, direction: "cw" | "ccw") =>
     request<Photo>(`/api/photos/${id}/rotate`, { method: "POST", body: JSON.stringify({ direction }) }),
-  render: (id: number) => request<{ job_id: number }>(`/api/photos/${id}/render`, { method: "POST" }),
+  render: (id: number, deviceId = 0) =>
+    request<{ job_id: number }>(`/api/photos/${id}/render`, {
+      method: "POST",
+      body: JSON.stringify({ device_id: deviceId }),
+    }),
   applyAudio: (id: number, gain: number) =>
     request<Photo>(`/api/photos/${id}/audio`, { method: "POST", body: JSON.stringify({ audio_gain_db: gain }) }),
   retry: (id: number) => request<{ job_id: number }>(`/api/photos/${id}/retry`, { method: "POST" }),
@@ -317,10 +358,17 @@ export const api = {
   displayPhoto: (id: number, deviceId: number, syncDisplay = false, asPhoto = false) =>
     request<{ job_id: number }>(`/api/photos/${id}/display`, {
       method: "POST",
-      body: JSON.stringify({ device_id: deviceId, sync_display: syncDisplay, as_photo: asPhoto }),
+      body: JSON.stringify({ device_id: deviceId, sync_display: syncDisplay, as_photo: asPhoto, deck_only: syncDisplay }),
     }),
   pushPhoto: (id: number) => request<{ job_ids: number[] }>(`/api/photos/${id}/push`, { method: "POST" }),
   job: (id: number) => request<Job>(`/api/jobs/${id}`, { cache: "no-store" }),
+  rendersPaused: () => request<{ paused: boolean }>("/api/jobs/pause", { cache: "no-store" }),
+  setRendersPaused: (paused: boolean) =>
+    request<{ paused: boolean }>("/api/jobs/pause", {
+      method: "PUT",
+      body: JSON.stringify({ paused }),
+      cache: "no-store",
+    }),
   cancelJob: (id: number) => {
     activeJobsToken += 1;
     activeJobsCache = null;
@@ -332,6 +380,8 @@ export const api = {
   },
   playlists: () => request<Playlist[]>("/api/playlists"),
   playlist: (id: number) => request<Playlist>(`/api/playlists/${id}`),
+  playlistSize: (id: number) =>
+    request<{ bytes: number; photos: number; videos: number; missing: number }>(`/api/playlists/${id}/size`),
   createPlaylist: (body: unknown) => request<Playlist>("/api/playlists", { method: "POST", body: JSON.stringify(body) }),
   savePlaylist: (id: number, body: unknown) =>
     request<Playlist>(`/api/playlists/${id}`, { method: "PATCH", body: JSON.stringify(body) }),

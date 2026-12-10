@@ -1,12 +1,38 @@
-import { frameSource, stereoEye } from "./frame";
+import { TILE_HEIGHT, TILE_WIDTH, frameSource, stereoEye } from "./frame";
 
-const COVER_VERTICAL = 110;
 const WIDTH_FIELD = 100;
+
+/** Zoom that grows the Fit to Width square until it fills a portrait tile. */
+export function vrScreenZoom(frameWidth = TILE_WIDTH, frameHeight = TILE_HEIGHT): number {
+  return Math.max(frameHeight / Math.max(frameWidth, 1), 1);
+}
 
 export type ViewRect = { x: number; y: number; w: number; h: number };
 
 const painted = new Map<string, HTMLCanvasElement>();
 const pixels = new WeakMap<HTMLImageElement, ImageData>();
+
+/** True when that axis still has black around the photo, so position slides it instead of cropping. */
+export function positionSlides(
+  image: HTMLImageElement,
+  fitMode: string,
+  zoom: number,
+  frameWidth: number,
+  frameHeight: number,
+  pack: string,
+  eye: string,
+): { x: boolean; y: boolean } {
+  if (isVr180(image.naturalWidth, image.naturalHeight, pack)) {
+    let scale = Math.max(zoom, 0.05);
+    if (fitMode === "cover") scale *= vrScreenZoom(frameWidth, frameHeight);
+    return {
+      x: frameWidth * scale < frameWidth - 0.5,
+      y: frameWidth * scale < frameHeight - 0.5,
+    };
+  }
+  const box = frameSource(image.naturalWidth, image.naturalHeight, fitMode, 0, 0, zoom, frameWidth, frameHeight, pack, eye);
+  return { x: box.destW < 0.999, y: box.destH < 0.999 };
+}
 
 export function isVr180(width: number, height: number, pack: string): boolean {
   if (pack !== "lr" && pack !== "tb") return false;
@@ -62,42 +88,28 @@ export function paintFrame(
     }
   }
   ctx.drawImage(sheet, 0, 0);
-  return { x: 0, y: aim.destY * frameHeight, w: frameWidth, h: aim.destH * frameHeight };
+  return { x: aim.destX * frameWidth, y: aim.destY * frameHeight, w: aim.viewW, h: aim.viewH };
 }
 
-type Aim = { yaw: number; pitch: number; hfov: number; viewW: number; viewH: number; destY: number; destH: number };
+type Aim = { yaw: number; pitch: number; hfov: number; viewW: number; viewH: number; destX: number; destY: number; destH: number };
 
 function perspectiveAim(fitMode: string, panX: number, panY: number, zoom: number, frameWidth: number, frameHeight: number): Aim {
-  const safeZoom = Math.max(zoom, 0.05);
+  let safeZoom = Math.max(zoom, 0.05);
   const px = Math.min(Math.max(panX, -1), 1);
   const py = Math.min(Math.max(panY, -1), 1);
   const frameW = Math.max(frameWidth, 1);
   const frameH = Math.max(frameHeight, 1);
-  let hfov: number;
-  let viewW: number;
-  let viewH: number;
-  let destY: number;
-  let destH: number;
-  if (fitMode === "width") {
-    hfov = zoomed(WIDTH_FIELD, safeZoom);
-    viewW = frameW;
-    viewH = Math.min(frameW, frameH);
-    destH = viewH / frameH;
-    destY = (1 - destH) / 2;
-  } else {
-    const vfov = zoomed(COVER_VERTICAL, safeZoom);
-    const aspect = frameW / frameH;
-    hfov = 2 * Math.atan(Math.tan(vfov / 2) * aspect);
-    viewW = frameW;
-    viewH = frameH;
-    destY = 0;
-    destH = 1;
-  }
-  hfov = Math.min(hfov, (160 * Math.PI) / 180);
+  if (fitMode === "cover") safeZoom *= vrScreenZoom(frameW, frameH);
+  const hfov = Math.min(zoomed(WIDTH_FIELD, safeZoom), (160 * Math.PI) / 180);
+  const viewW = Math.max(Math.round(Math.min(frameW, frameW * safeZoom)), 1);
+  const viewH = Math.max(Math.round(Math.min(frameH, frameW * safeZoom)), 1);
+  const destH = viewH / frameH;
+  const destX = Math.max(frameW - viewW, 0) * (px + 1) / 2 / frameW;
+  const destY = Math.max(frameH - viewH, 0) * (py + 1) / 2 / frameH;
   const vfov = 2 * Math.atan(Math.tan(hfov / 2) / Math.max(viewW / viewH, 1e-6));
   const yaw = px * Math.max(Math.PI / 2 - hfov / 2, 0);
   const pitch = -py * Math.max(Math.PI / 2 - vfov / 2, 0);
-  return { yaw, pitch, hfov, viewW, viewH, destY, destH };
+  return { yaw, pitch, hfov, viewW, viewH, destX, destY, destH };
 }
 
 function zoomed(degrees: number, zoom: number) {
@@ -134,7 +146,8 @@ function renderPerspective(
   const radians = (roll * Math.PI) / 180;
   const cosRoll = Math.cos(radians);
   const sinRoll = Math.sin(radians);
-  const dy = Math.min(Math.max(Math.round(aim.destY * frameHeight), 0), frameHeight - 1);
+  const dy = Math.min(Math.max(Math.round(aim.destY * frameHeight), 0), Math.max(frameHeight - 1, 0));
+  const dx = Math.min(Math.max(Math.round(aim.destX * frameWidth), 0), Math.max(frameWidth - 1, 0));
   const out = ctx.createImageData(frameWidth, frameHeight);
   const data = out.data;
   const src = source.data;
@@ -156,7 +169,10 @@ function renderPerspective(
       const latitude = Math.atan2(worldY, Math.hypot(turnedX, worldZ));
       const sx = (longitude / Math.PI + 0.5) * sourceW - 0.5 + originX;
       const sy = (0.5 - latitude / Math.PI) * sourceH - 0.5 + originY;
-      const pixel = (dy + row) * frameWidth + col;
+      const pixelX = dx + col;
+      const pixelY = dy + row;
+      if (pixelX >= frameWidth || pixelY >= frameHeight) continue;
+      const pixel = pixelY * frameWidth + pixelX;
       const [r, g, b, a] = bilinear(src, fullW, source.height, sx, sy);
       data[pixel * 4] = r;
       data[pixel * 4 + 1] = g;

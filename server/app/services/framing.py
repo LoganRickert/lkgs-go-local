@@ -22,6 +22,14 @@ class FramePlacement:
     dest_h: float
 
 
+def width_zoom_factor(image_width: float, image_height: float, frame_width: float, frame_height: float) -> float:
+    """How far Zoom 1 must grow before the photo fills the tile. Below 1, Zoom 1 already fills it."""
+
+    frame_aspect = max(float(frame_width), 1.0) / max(float(frame_height), 1.0)
+    image_aspect = max(float(image_width), 1.0) / max(float(image_height), 1.0)
+    return image_aspect / frame_aspect
+
+
 def frame_placement(
     image_width: int,
     image_height: int,
@@ -34,8 +42,9 @@ def frame_placement(
 ) -> FramePlacement:
     """Place the photo on the tile without stretching it.
 
-    Width matches the tile width. A shorter photo leaves black above and below.
-    Cover matches the tile height. A narrower photo leaves black at the sides.
+    Zoom 1 fits the full width. A larger zoom enlarges that picture across the
+    tile, and the bars shrink until the photo fills the frame. Cover is that
+    same zoom multiplied by the amount Fit to Screen adds.
     """
 
     zoom = max(float(zoom), 0.05)
@@ -44,40 +53,31 @@ def frame_placement(
     image_w = max(float(image_width), 1.0)
     image_h = max(float(image_height), 1.0)
     frame_aspect = max(float(frame_width), 1.0) / max(float(frame_height), 1.0)
-    image_aspect = image_w / image_h
-
-    if fit_mode == "width":
-        dest_w = 1.0
-        dest_h = min(1.0, frame_aspect / image_aspect)
-        fit_w = image_w
-        fit_h = image_h
-        if dest_h >= 1.0:
-            fit_h = min(image_h, image_w / frame_aspect)
-            fit_w = fit_h * frame_aspect
-    else:
-        dest_h = 1.0
-        dest_w = min(1.0, image_aspect / frame_aspect)
-        fit_w = image_w
-        fit_h = image_h
-        if dest_w >= 1.0:
-            fit_w = min(image_w, image_h * frame_aspect)
-            fit_h = fit_w / frame_aspect
-
-    scale = min(1.0, 1.0 / zoom)
-    src_w = max(fit_w * scale, 1.0)
-    src_h = max(fit_h * scale, 1.0)
-    src_x = max(image_w - src_w, 0.0) * (pan_x + 1.0) / 2.0
-    src_y = max(image_h - src_h, 0.0) * (pan_y + 1.0) / 2.0
+    if fit_mode == "cover":
+        zoom *= width_zoom_factor(image_w, image_h, frame_width, frame_height)
+        zoom = max(zoom, 0.05)
+    window_w = image_w / zoom
+    window_h = window_w / frame_aspect
+    src_w = max(min(image_w, window_w), 1.0)
+    src_h = max(min(image_h, window_h), 1.0)
+    dest_w = 1.0 if src_w >= window_w - 1e-6 else src_w / window_w
+    dest_h = 1.0 if src_h >= window_h - 1e-6 else src_h / window_h
     return FramePlacement(
-        src_x,
-        src_y,
+        _along(pan_x, image_w - src_w),
+        _along(pan_y, image_h - src_h),
         src_w,
         src_h,
-        (1.0 - dest_w) / 2.0,
-        (1.0 - dest_h) / 2.0,
+        _along(pan_x, 1.0 - dest_w),
+        _along(pan_y, 1.0 - dest_h),
         dest_w,
         dest_h,
     )
+
+
+def _along(pan: float, slack: float) -> float:
+    """Where a span sits in its free space. -1 is the start, 1 is the end, 0 is the middle."""
+
+    return max(slack, 0.0) * (pan + 1.0) / 2.0
 
 
 def canvas_depth(

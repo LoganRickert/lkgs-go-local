@@ -3,9 +3,10 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { Layer } from "../api";
 import { TILE_HEIGHT, TILE_WIDTH } from "../frame";
+import { easedDepth } from "../depthEase";
 import { paintFrame } from "../project";
 import { gradeRect, type Grade } from "../grade";
-import { drawLayerBox, drawLayerText, layerFont, layersInDepthOrder, loadLayerFonts } from "../layerDraw";
+import { drawLayerBox, drawLayerImage, drawLayerText, layerFont, layersInDepthOrder, loadLayerFonts, loadLayerImage, peekLayerImage } from "../layerDraw";
 
 type Props = {
   image: HTMLImageElement | null;
@@ -17,6 +18,7 @@ type Props = {
   focus: number;
   showFocus: boolean;
   depthScale: number;
+  depthEase: number;
   depthEdge: "" | "black" | "background";
   stereoPack?: "" | "lr" | "tb";
   stereoEye?: "" | "lr" | "rl";
@@ -89,14 +91,23 @@ export function DepthView(props: Props) {
     const focusTint = new THREE.Color();
     const focusPlane = new THREE.Mesh(
       new THREE.PlaneGeometry(planeW + 0.08, planeH + 0.08),
-      new THREE.MeshBasicMaterial({ color: focusTint, transparent: true, opacity: 0.28, side: THREE.DoubleSide }),
+      new THREE.MeshBasicMaterial({
+        color: focusTint,
+        transparent: true,
+        opacity: 0.28,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
     );
+    // Layers use a higher render order, so they paint after this tint.
+    focusPlane.renderOrder = 0;
     const layerGroup = new THREE.Group();
     scene.add(mesh, surfaceMesh, cliffMesh, focusPlane, layerGroup);
 
     let frame = 0;
     let layerKey = "";
     const triedFonts = new Set<string>();
+    const triedImages = new Set<string>();
     void loadLayerFonts().then(() => {
       layerKey = "";
     });
@@ -109,6 +120,7 @@ export function DepthView(props: Props) {
       camera.updateProjectionMatrix();
       paint(colorCanvas, view.image, view, "#000000", true);
       paint(depthCanvas, view.depth, view, "#000000", false);
+      easeDepthCanvas(depthCanvas, view.focus, view.depthEase || 0);
       colorTex.needsUpdate = true;
       depthTex.needsUpdate = true;
       // 200 on the slider matches the relief the old 0.012 factor showed at 25.
@@ -132,6 +144,15 @@ export function DepthView(props: Props) {
       focusTint.setHSL(Math.min(Math.max(view.focus, 0), 1), 0.8, 0.48);
       focusPlane.position.z = view.focus * material.displacementScale;
       focusPlane.visible = view.showFocus;
+      const waitingImages = view.layers
+        .filter((layer) => layer.kind === "image" && layer.enabled && layer.image_url && !peekLayerImage(layer.image_url) && !triedImages.has(layer.image_url))
+        .map((layer) => layer.image_url);
+      if (waitingImages.length) {
+        for (const src of waitingImages) triedImages.add(src);
+        void Promise.all(waitingImages.map((src) => loadLayerImage(src))).then(() => {
+          layerKey = "";
+        });
+      }
       const specs = view.layers
         .filter((layer) => layer.kind === "text" && layer.enabled && layer.text.trim())
         .map((layer) => layerFont(layer, TILE_HEIGHT));
@@ -142,10 +163,15 @@ export function DepthView(props: Props) {
           layerKey = "";
         });
       }
-      const nextKey = JSON.stringify({ layers: view.layers, scale: material.displacementScale, focus: view.focus });
+      const nextKey = JSON.stringify({
+        layers: view.layers,
+        scale: material.displacementScale,
+        focus: view.focus,
+        ease: view.depthEase || 0,
+      });
       if (nextKey !== layerKey) {
         layerKey = nextKey;
-        syncLayers(layerGroup, view, material.displacementScale);
+        syncLayers(layerGroup, view, material.displacementScale, view.depthEase || 0);
       }
       controls.update();
       renderer.render(scene, camera);
@@ -290,13 +316,36 @@ function paint(
   if (adjust) gradeRect(ctx, placed.x, placed.y, placed.w, placed.h, view.grade);
 }
 
-function syncLayers(group: THREE.Group, view: Props, scale: number) {
+function easeDepthCanvas(canvas: HTMLCanvasElement, focus: number, ease: number) {
+  if (ease <= 0) return;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return;
+  const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const data = image.data;
+  for (let i = 0; i < data.length; i += 4) {
+    const stored = Math.min(1, Math.max(0, easedDepth(data[i] / 255, focus, ease)));
+    const byte = Math.round(stored * 255);
+    data[i] = byte;
+    data[i + 1] = byte;
+    data[i + 2] = byte;
+  }
+  ctx.putImageData(image, 0, 0);
+}
+
+function reliefZ(depth: number, focus: number, ease: number, scale: number) {
+  return Math.min(1, Math.max(0, easedDepth(depth, focus, ease))) * scale;
+}
+
+function syncLayers(group: THREE.Group, view: Props, scale: number, ease: number) {
   for (const child of [...group.children]) {
     group.remove(child);
     const mesh = child as THREE.Mesh;
     mesh.geometry.dispose();
-    const material = mesh.material;
-    if (!Array.isArray(material)) {
+    const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    const seen = new Set<THREE.Material>();
+    for (const material of materials) {
+      if (seen.has(material)) continue;
+      seen.add(material);
       if ("map" in material && material.map instanceof THREE.Texture) material.map.dispose();
       material.dispose();
     }
@@ -306,7 +355,9 @@ function syncLayers(group: THREE.Group, view: Props, scale: number) {
   layersInDepthOrder(view.layers).forEach((layer, order) => {
     if (!layer.enabled) return;
     if (layer.kind === "text" && !layer.text.trim()) return;
-    const textMap = layer.kind === "text" ? textTexture(layer) : (layer.radius || 0) > 0 ? boxTexture(layer) : null;
+    if (layer.kind === "image" && !layer.image_url) return;
+    const textMap = layer.kind === "text" ? textTexture(layer) : layer.kind === "image" ? imageTexture(layer) : (layer.radius || 0) > 0 ? boxTexture(layer) : null;
+    if (layer.kind === "image" && !textMap) return;
     const material = textMap
       ? new THREE.MeshBasicMaterial({
           map: textMap,
@@ -314,6 +365,9 @@ function syncLayers(group: THREE.Group, view: Props, scale: number) {
           opacity: layer.opacity,
           side: THREE.DoubleSide,
           depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          polygonOffsetUnits: -1,
         })
       : new THREE.MeshStandardMaterial({
           color: layer.color,
@@ -322,21 +376,106 @@ function syncLayers(group: THREE.Group, view: Props, scale: number) {
           roughness: 0.9,
           side: THREE.DoubleSide,
           depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          polygonOffsetUnits: -1,
         });
-    const mesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(Math.max(layer.w, 0.02) * planeW, Math.max(layer.h, 0.02) * planeH, textMap ? 1 : 24, textMap ? 1 : 40),
-      material,
-    );
-    // Overlays sit in front of the relief. A sliced layer sits on its own
-    // depth, so photo pixels closer than that depth cover it.
-    const z = layer.sliced
-      ? layer.depth * scale + 0.001
-      : scale + 0.02 + layer.depth * Math.max(scale * 0.2, 0.015);
-    mesh.position.set((layer.x + layer.w / 2 - 0.5) * planeW, (0.5 - (layer.y + layer.h / 2)) * planeH, z);
-    mesh.rotation.z = -((layer.rotation || 0) * Math.PI) / 180;
+    const widthSeg = textMap ? 1 : 24;
+    const heightSeg = textMap ? 1 : 40;
+    const faceW = Math.max(layer.w, 0.02) * planeW;
+    const faceH = Math.max(layer.h, 0.02) * planeH;
+    // A flat plane at the layer depth. The photo mesh covers it where the
+    // photo is closer. The bias keeps an equal depth on the layer. Thickness
+    // hangs behind that face and does not move it.
+    const frontZ = reliefZ(layer.depth, view.focus, ease, scale) + scale * 0.004;
+    const placeX = (layer.x + layer.w / 2 - 0.5) * planeW;
+    const placeY = (0.5 - (layer.y + layer.h / 2)) * planeH;
+    const turn = -((layer.rotation || 0) * Math.PI) / 180;
+    const thickness = layer.kind === "image" ? 0 : Math.min(1, Math.max(0, layer.thickness || 0));
+    const extrusion = Math.max(reliefZ(layer.depth, view.focus, ease, scale) - reliefZ(Math.max(0, layer.depth - thickness), view.focus, ease, scale), 0);
+    if (!textMap && extrusion > 0.0004) {
+      const side = sideMaterial(layer);
+      const slab = new THREE.Mesh(new THREE.BoxGeometry(faceW, faceH, extrusion), [side, side, side, side, material, side]);
+      slab.position.set(placeX, placeY, frontZ - extrusion / 2);
+      slab.rotation.z = turn;
+      slab.renderOrder = order + 1;
+      group.add(slab);
+      return;
+    }
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(faceW, faceH, widthSeg, heightSeg), material);
+    mesh.position.set(placeX, placeY, frontZ);
+    mesh.rotation.z = turn;
     mesh.renderOrder = order + 1;
     group.add(mesh);
+    const canvas = textMap?.image instanceof HTMLCanvasElement ? textMap.image : null;
+    if (canvas && extrusion > 0.0004) {
+      const side = glyphThickness(canvas, faceW, faceH, extrusion, sideMaterial(layer));
+      if (!side) return;
+      side.position.set(placeX, placeY, frontZ - extrusion / 2);
+      side.rotation.z = turn;
+      side.renderOrder = order;
+      group.add(side);
+    }
   });
+}
+
+function sideMaterial(layer: Layer) {
+  const color = new THREE.Color(layer.color);
+  color.multiplyScalar(0.55);
+  return new THREE.MeshBasicMaterial({
+    color,
+    transparent: layer.opacity < 0.999,
+    opacity: layer.opacity,
+    side: THREE.DoubleSide,
+  });
+}
+
+function glyphThickness(canvas: HTMLCanvasElement, faceW: number, faceH: number, extrusion: number, material: THREE.Material) {
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx || canvas.width < 1 || canvas.height < 1) return null;
+  const cols = Math.min(96, Math.max(12, Math.round(canvas.width / 4)));
+  const rows = Math.min(160, Math.max(8, Math.round(canvas.height / 4)));
+  const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const data = image.data;
+  const on = new Uint8Array(cols * rows);
+  for (let y = 0; y < canvas.height; y += 1) {
+    const row = Math.min(rows - 1, Math.floor((y * rows) / canvas.height));
+    for (let x = 0; x < canvas.width; x += 1) {
+      if (data[(y * canvas.width + x) * 4 + 3] <= 40) continue;
+      on[row * cols + Math.min(cols - 1, Math.floor((x * cols) / canvas.width))] = 1;
+    }
+  }
+  let count = 0;
+  for (let i = 0; i < on.length; i += 1) count += on[i];
+  if (!count) return null;
+  const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(faceW / cols, faceH / rows, extrusion), material, count);
+  const dummy = new THREE.Object3D();
+  let index = 0;
+  for (let row = 0; row < rows; row += 1) {
+    for (let col = 0; col < cols; col += 1) {
+      if (!on[row * cols + col]) continue;
+      dummy.position.set((col + 0.5) / cols * faceW - faceW / 2, faceH / 2 - (row + 0.5) / rows * faceH, 0);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(index, dummy.matrix);
+      index += 1;
+    }
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.frustumCulled = false;
+  return mesh;
+}
+
+function imageTexture(layer: Layer): THREE.CanvasTexture | null {
+  const picture = layer.image_url ? peekLayerImage(layer.image_url) : null;
+  if (!picture) return null;
+  const width = Math.max(Math.round(layer.w * TILE_WIDTH), 1);
+  const height = Math.max(Math.round(layer.h * TILE_HEIGHT), 1);
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (ctx) drawLayerImage(ctx, layer, picture, 0, 0, width, height);
+  return canvasTexture(canvas);
 }
 
 function textTexture(layer: Layer): THREE.CanvasTexture {

@@ -1,6 +1,6 @@
 import { Loader2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useNavigate, useParams } from "react-router-dom";
 import { api, type Device, type Playlist } from "../api";
 import { useStatus } from "../status";
 import { SendMeter } from "../components/SendMeter";
@@ -106,17 +106,23 @@ function statusFacts(diagnostics: Record<string, Probe>) {
 
 export function DevicePage() {
   const params = useParams();
+  const navigate = useNavigate();
   const id = Number(params.id);
   const [device, setDevice] = useState<Device | null>(null);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [playlistId, setPlaylistId] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
-  const [sending, setSending] = useState<"" | "play" | "sync">("");
+  const [sending, setSending] = useState<"" | "play" | "sync" | "pin">("");
+  const [sendWhere, setSendWhere] = useState<"" | "pin" | "playlist">("");
   const [sendProgress, setSendProgress] = useState<{ sent: number; total: number } | null>(null);
   const [phase, setPhase] = useState("");
   const [sendError, setSendError] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
   const rebootDialog = useRef<HTMLDialogElement>(null);
+  const deleteDialog = useRef<HTMLDialogElement>(null);
+  const calibrationFile = useRef<HTMLInputElement>(null);
+  const [calibrationName, setCalibrationName] = useState("");
+  const [calibrationBusy, setCalibrationBusy] = useState(false);
   const alive = useRef(true);
   const cancelSend = useRef(false);
   const setStatus = useStatus();
@@ -211,12 +217,60 @@ export function DevicePage() {
         )}
         <h3 id="device-playback">Playback</h3>
         <div className="actions">
+          <button
+            type="button"
+            title="Upload currentlyPlaying.json so the Go loads server.deck."
+            onClick={() => void pin()}
+            disabled={sending !== ""}
+            aria-busy={sending === "pin"}
+          >
+            Sync currentlyPlaying
+          </button>
           <button type="button" onClick={() => send("play", "Playing")}>Play</button>
           <button type="button" className="secondary" onClick={() => send("pause", "Paused")}>Pause</button>
           <button type="button" className="secondary" onClick={() => send("next", "Next")}>Next</button>
           <button type="button" className="secondary" onClick={() => send("previous", "Previous")}>Previous</button>
           <button type="button" className="secondary" onClick={() => dialog.current?.showModal()}>Show Info on Device</button>
           <button type="button" className="secondary" onClick={() => rebootDialog.current?.showModal()}>Reboot</button>
+        </div>
+        {sendWhere === "pin" && (sending || phase) && !sendError && (
+          <div className="working-stack">
+            <div className="working-row">
+              <p className={sending ? "notice working" : "notice ok"} role="status">
+                {sending && <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />}
+                {phase}
+              </p>
+              {sending && (
+                <button type="button" className="secondary" onClick={() => { cancelSend.current = true; setPhase("Cancelling"); setStatus("Cancelling"); }}>
+                  Cancel
+                </button>
+              )}
+            </div>
+            {sendProgress && <SendMeter sent={sendProgress.sent} total={sendProgress.total} />}
+          </div>
+        )}
+        {sendWhere === "pin" && sendError && <p className="notice bad" role="alert">{sendError}</p>}
+        <h3 id="device-calibration">Calibration</h3>
+        <p>{device.calibration_serial || "No Calibration"}</p>
+        <div className="fields">
+          <label>
+            Calibration File
+            <input
+              ref={calibrationFile}
+              type="file"
+              accept="application/json,.json"
+              disabled={calibrationBusy}
+              onChange={(event: ChangeEvent<HTMLInputElement>) => setCalibrationName(event.target.files?.[0]?.name || "")}
+            />
+          </label>
+          <div className="actions">
+            <button type="button" onClick={() => void uploadCalibration()} disabled={calibrationBusy || calibrationName === ""} aria-busy={calibrationBusy}>
+              Upload Calibration
+            </button>
+            <button type="button" className="secondary" onClick={() => void removeCalibration()} disabled={calibrationBusy || !device.calibration_serial}>
+              Remove Calibration
+            </button>
+          </div>
         </div>
       </section>
       <section className="panel" aria-labelledby="device-playlist">
@@ -234,7 +288,7 @@ export function DevicePage() {
             <button type="button" onClick={() => publish(false)} disabled={sending !== ""}>Play Playlist</button>
             <button type="button" className="secondary" onClick={() => publish(true)} disabled={sending !== ""}>Sync Playlist</button>
           </div>
-          {(sending || phase) && !sendError && (
+          {sendWhere === "playlist" && (sending || phase) && !sendError && (
             <div className="working-stack">
               <div className="working-row">
                 <p className={sending ? "notice working" : "notice ok"} role="status">
@@ -250,7 +304,7 @@ export function DevicePage() {
               {sendProgress && <SendMeter sent={sendProgress.sent} total={sendProgress.total} />}
             </div>
           )}
-          {sendError && <p className="notice bad" role="alert">{sendError}</p>}
+          {sendWhere === "playlist" && sendError && <p className="notice bad" role="alert">{sendError}</p>}
         </div>
       </section>
       <section className="panel" aria-labelledby="device-activity">
@@ -271,6 +325,11 @@ export function DevicePage() {
           })}
         </ul>
       </section>
+      <div className="actions delete-row">
+        <button type="button" className="danger" onClick={() => deleteDialog.current?.showModal()} disabled={sending !== ""}>
+          Delete Device
+        </button>
+      </div>
       </div>
       <dialog className="dialog" ref={dialog}>
         <h2>Show Info on Device</h2>
@@ -286,6 +345,25 @@ export function DevicePage() {
             Show Info on Device
           </button>
           <button type="button" className="secondary" onClick={() => dialog.current?.close()}>Cancel</button>
+        </div>
+      </dialog>
+      <dialog className="dialog" ref={deleteDialog} aria-labelledby="delete-device">
+        <h2 id="delete-device">Delete Device</h2>
+        <p>This removes the device from this app. Photos and playlists stay. A later scan, or adding this address again, creates a new device with no history.</p>
+        <div className="row">
+          <button
+            type="button"
+            className="danger"
+            onClick={() => {
+              api.deleteDevice(id).then(() => navigate("/")).catch((error: Error) => {
+                setStatus(error.message);
+                deleteDialog.current?.close();
+              });
+            }}
+          >
+            Delete Device
+          </button>
+          <button type="button" className="secondary" onClick={() => deleteDialog.current?.close()}>Cancel</button>
         </div>
       </dialog>
       <dialog className="dialog" ref={rebootDialog}>
@@ -325,12 +403,73 @@ export function DevicePage() {
       .finally(() => setRefreshing(false));
   }
 
+  function uploadCalibration() {
+    const file = calibrationFile.current?.files?.[0];
+    if (!file) return;
+    setCalibrationBusy(true);
+    api.uploadCalibration(id, file)
+      .then((next) => {
+        setDevice(next);
+        setCalibrationName("");
+        if (calibrationFile.current) calibrationFile.current.value = "";
+        setStatus("Calibration uploaded");
+      })
+      .catch((error: Error) => setStatus(error.message))
+      .finally(() => setCalibrationBusy(false));
+  }
+
+  function removeCalibration() {
+    setCalibrationBusy(true);
+    api.deleteCalibration(id)
+      .then((next) => {
+        setDevice(next);
+        setStatus("Calibration removed");
+      })
+      .catch((error: Error) => setStatus(error.message))
+      .finally(() => setCalibrationBusy(false));
+  }
+
   function send(command: string, label: string) {
     api.playback(id, command).then(() => setStatus(label)).catch((error: Error) => setStatus(error.message));
   }
 
+  async function pin() {
+    setSending("pin");
+    setSendWhere("pin");
+    setSendError("");
+    setPhase("Sending currentlyPlaying.json");
+    setStatus("Sending currentlyPlaying.json");
+    cancelSend.current = false;
+    try {
+      const job = await api.syncCurrentlyPlaying(id);
+      const outcome = await watchJob(job.job_id, (message) => {
+        setPhase(message);
+        setStatus(message);
+      }, {
+        cancelled: () => cancelSend.current,
+        alive: () => alive.current,
+        onProgress: (sent, total) => setSendProgress(total > 0 ? { sent, total } : null),
+      });
+      if (outcome === "cancelled") {
+        setPhase("Cancelled");
+        setStatus("Cancelled");
+      }
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "The send failed";
+      setSendError(message);
+      setPhase("");
+      setStatus(message);
+    } finally {
+      if (alive.current) {
+        setSending("");
+        setSendProgress(null);
+      }
+    }
+  }
+
   async function publish(sync: boolean) {
     setSending(sync ? "sync" : "play");
+    setSendWhere("playlist");
     setSendError("");
     setPhase(sync ? "Syncing" : "Playing");
     setStatus(sync ? "Syncing" : "Playing");

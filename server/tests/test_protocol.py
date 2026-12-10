@@ -2,6 +2,7 @@ import numpy as np
 
 from app.services.decks import DeckError, apply_quilt_marker, card, clean_transition, quilt_marker, quilt_sidecar
 from app.services.framing import frame_placement, paint_frame, suggested_depth_scale
+from app.services.quilt import disparity_reach, shape_disparity
 from app.services.protocol import encode_frame, getm_command, parse_frame
 
 
@@ -99,6 +100,35 @@ def test_sidecar_view_count():
     side = quilt_sidecar(11, 6)
     assert side["quilt_settings"]["viewTotal"] == 66
     assert side["quilt_settings"]["aspect"] == 0.5625
+
+
+def test_a_short_photo_slides_before_it_fills_the_tile():
+    high = frame_placement(800, 400, "width", 0, -1, 1, 372, 682)
+    mid = frame_placement(800, 400, "width", 0, 0, 1, 372, 682)
+    low = frame_placement(800, 400, "width", 0, 1, 1, 372, 682)
+    assert abs(high.dest_y) < 1e-6
+    assert abs(mid.dest_y - (1 - mid.dest_h) / 2) < 1e-6
+    assert low.dest_y > mid.dest_y
+    assert abs(low.dest_y + low.dest_h - 1) < 1e-6
+    factor = (800 / 400) / (372 / 682)
+    filled = frame_placement(800, 400, "width", 0, 1, factor * 1.2, 372, 682)
+    assert filled.dest_h == 1
+    assert abs(filled.dest_y) < 1e-6
+    assert filled.src_y > 1
+
+
+def test_zoom_grows_across_the_tile():
+    wide = frame_placement(800, 400, "width", 0, 0, 1, 372, 682)
+    factor = (800 / 400) / (372 / 682)
+    mid = frame_placement(800, 400, "width", 0, 0, 2, 372, 682)
+    assert mid.dest_w == 1
+    assert wide.dest_h < mid.dest_h < 1
+    screen = frame_placement(800, 400, "width", 0, 0, factor, 372, 682)
+    cover = frame_placement(800, 400, "cover", 0, 0, 1, 372, 682)
+    assert abs(screen.dest_h - 1) < 1e-6
+    assert abs(screen.src_w - cover.src_w) < 1e-3
+    assert abs(screen.src_h - cover.src_h) < 1e-3
+    assert abs((screen.src_w / screen.src_h) - (372 / 682)) < 0.02
 
 
 def test_fit_keeps_the_photo_aspect():
@@ -256,3 +286,18 @@ def test_depth_scale_is_not_capped_at_one():
     disparity = np.linspace(0, 1, 100, dtype=np.float32).reshape(10, 10)
     scale = suggested_depth_scale(disparity, view_count=66)
     assert scale > 8
+
+
+def test_depth_ease_keeps_the_slope_at_the_focus_and_caps_both_ends():
+    depth = np.array([0.0, 0.48, 0.5, 0.52, 1.0], np.float32)
+    linear = shape_disparity(depth, 0.5, 200, 0)
+    assert abs(float(linear[2])) < 1e-4
+    assert abs(float(linear[3]) - 4) < 1e-3
+    assert abs(float(linear[4]) - 100) < 1e-3
+    eased = shape_disparity(depth, 0.5, 200, 1)
+    assert abs(float(eased[3]) - 4) < 0.2
+    assert float(eased[4]) < 30
+    assert float(eased[0]) > -30
+    assert float(eased[4]) > float(eased[3])
+    assert disparity_reach(0.5, 200, 0) == 100
+    assert disparity_reach(0.5, 200, 1) < 30

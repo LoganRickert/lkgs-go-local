@@ -186,6 +186,30 @@ def discover(timeout: float = 2.0, port: int = DISCOVERY_PORT) -> list[tuple[str
     return found
 
 
+def discover_at(ip: str, timeout: float = 2.0, port: int = DISCOVERY_PORT) -> tuple[str, dict[str, Any]] | None:
+    """One DISC to a single address. This does not walk the subnet."""
+
+    payload = encode_frame({"cmd": "DISC", "rid": 1})
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(timeout)
+        sock.sendto(payload, (ip, port))
+        while True:
+            try:
+                data, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                return None
+            try:
+                body = parse_frame(data)
+            except ProtocolError:
+                continue
+            return addr[0], body
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
 def local_address(peer: str | None = None) -> str:
     """Address this computer uses to reach the Go. UDP connect sends nothing."""
 

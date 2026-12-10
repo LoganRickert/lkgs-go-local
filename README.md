@@ -90,9 +90,9 @@ The editor shows the crop you'll see on the Go, not the whole sheet of views. Sw
 
 ![3D view. The same crop as a depth relief, with focus highlighted.](screenshots/lkgs-edit-edit-3D.jpg)
 
-You can also adjust the color or add text and boxes. For example, to tuck a caption behind someone in the foreground, add a text layer, set its depth behind the person, and turn on **Sliced In**. See the [editor guide](docs/editor.md) for the layer controls and the difference between displaying a photo and syncing a copy to the Go.
+You can also adjust the color or add text and boxes. For example, to tuck a caption behind someone in the foreground, add a text layer and set its depth behind the person. Depth 1 keeps the layer in front of the photo. See the [editor guide](docs/editor.md) for the layer controls and the difference between displaying a photo and syncing a copy to the Go.
 
-![A text layer, with rotation, opacity, depth, and Sliced In.](screenshots/lkgs-edit-edit-layers.jpg)
+![A text layer, with rotation, opacity, and depth.](screenshots/lkgs-edit-edit-layers.jpg)
 
 New photos start at a depth of 75. New videos start at 40. Change **Default Photo Depth** or **Default Video Depth** in **Settings** if you want a different starting point. It won't change photos or videos you've already edited. The default output is a 4k JPEG at quality 70; you can also choose a smaller quilt or save as PNG.
 
@@ -102,7 +102,7 @@ For a batch of new photos, pick a playlist under **Add Uploads To** before dropp
 
 ![Playlists. Saved lists, with New Playlist and Import Playlist.](screenshots/lkgs-playlists.jpg)
 
-For photos already in your library, open **Playlists**, choose **New Playlist**, then **Add Photos**. Drag the photos into the order you want. Pick your Go at the top of the playlist and choose **Play Playlist**. This sends only what's changed. Use **Sync Playlist** if you need to resend the whole thing. You can also play a playlist from the device page.
+For photos already in your library, open **Playlists**, choose **New Playlist**, then **Add Photos**. Drag the photos into the order you want. Pick your Go at the top of the playlist and choose **Play Playlist**. This sends only what's changed. Use **Sync Playlist** to resend the playlist. A file with a unique name that is already on the Go stays there. You can also play a playlist from the device page.
 
 To move a playlist to another computer, choose **Download with Photos**, then **Import Playlist** on the other computer. **Download Playlist** saves a smaller JSON file for when the matching photos are already in the destination library. See the [playlist file format](docs/import-format.md) for what each export includes.
 

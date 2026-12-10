@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.models import Layer, Photo, Playlist, PlaylistItem
 from app.services.hashing import settings_hash, sha256_file
+from app.services.layers import ASSET_NAME
 from app.services.library_store import copy_file, photo_dir, tags_text
 
 
@@ -31,6 +32,15 @@ def _depth_stride(session: Session, raw: dict) -> int:
 
         return default_depth_stride(int(get_value(session, "video_fps")))
     return min(max(int(value), 1), 240)
+
+
+def _depth_ease(raw: dict, fallback: float) -> float:
+    if raw.get("depth_ease") is None:
+        return float(fallback or 0)
+    try:
+        return min(max(float(raw.get("depth_ease")), 0.0), 1.0)
+    except (TypeError, ValueError):
+        return float(fallback or 0)
 
 
 def _depth_edge(raw: dict) -> str:
@@ -85,17 +95,21 @@ def export_playlist(session: Session, playlist: Playlist, include_photos: bool) 
             "tint": photo.tint,
             "hue": photo.hue,
             "depth_scale": photo.depth_scale,
+            "depth_ease": float(getattr(photo, "depth_ease", 0) or 0),
             "depth_edge": photo.depth_edge or "",
             "stereo_pack": photo.stereo_pack or "",
             "stereo_eye": photo.stereo_eye or "",
             "depth_source": photo.depth_source or "",
-            "depth_interpolate": bool(photo.depth_interpolate) if photo.depth_interpolate is not None else True,
+            "depth_interpolate": bool(photo.depth_interpolate) if photo.depth_interpolate is not None else False,
             "depth_stride": int(photo.depth_stride or 12),
             "unique_on_device": photo.unique_on_device,
             "output_format": photo.output_format,
             "media_type": photo.media_type,
             "audio_gain_db": photo.audio_gain_db,
             "view_roll": photo.view_roll,
+            "keyframes_enabled": bool(getattr(photo, "keyframes_enabled", False)),
+            "keyframe_interval": float(getattr(photo, "keyframe_interval", 1) or 1),
+            "keyframes": _export_keyframes(photo),
             "layers": [_layer_dict(layer) for layer in photo.layers],
         }
         items.append(entry)
@@ -124,6 +138,11 @@ def export_playlist(session: Session, playlist: Playlist, include_photos: bool) 
                 suffix = Path(photo.quilt_path).suffix
                 _add_path(archive, f"photos/{folder}/quilt{suffix}", photo.quilt_path)
                 _add_path(archive, f"photos/{folder}/quilt{suffix}.json", photo.sidecar_path)
+            if photo.source_path:
+                layer_root = Path(photo.source_path).parent / "layers"
+                for layer in photo.layers:
+                    if layer.kind == "image" and layer.asset and ASSET_NAME.fullmatch(layer.asset):
+                        _add_path(archive, f"photos/{folder}/layers/{layer.asset}", str(layer_root / layer.asset))
     return buffer.getvalue()
 
 
@@ -236,11 +255,12 @@ def _clone_photo(session: Session, settings: Settings, existing: Photo, raw: dic
         tint=_grade_value(raw, "tint"),
         hue=_grade_value(raw, "hue", 180),
         depth_scale=float(raw.get("depth_scale") if raw.get("depth_scale") is not None else existing.depth_scale),
+        depth_ease=_depth_ease(raw, getattr(existing, "depth_ease", 0) or 0),
         depth_edge=_depth_edge(raw),
         stereo_pack=_stereo_field(raw, "stereo_pack", {"", "lr", "tb"}),
         stereo_eye=_stereo_field(raw, "stereo_eye", {"", "lr", "rl"}),
         depth_source=_stereo_field(raw, "depth_source", {"", "raft", "defom"}),
-        depth_interpolate=bool(raw["depth_interpolate"]) if raw.get("depth_interpolate") is not None else True,
+        depth_interpolate=bool(raw["depth_interpolate"]) if raw.get("depth_interpolate") is not None else False,
         depth_stride=_depth_stride(session, raw),
         view_roll=_view_roll(raw),
         unique_on_device=bool(raw.get("unique_on_device")),
@@ -264,6 +284,9 @@ def _clone_photo(session: Session, settings: Settings, existing: Photo, raw: dic
             copy_file(Path(source), dest)
             setattr(photo, attr, str(dest))
     _add_layers(session, photo, raw.get("layers") or [])
+    if existing.source_path:
+        _copy_layer_assets(Path(existing.source_path).parent / "layers", folder, raw.get("layers") or [])
+    _apply_keyframes(session, photo, raw)
     photo.settings_hash = settings_hash(photo, list(photo.layers))
     return photo
 
@@ -294,11 +317,12 @@ def _photo_from_zip(
         tint=_grade_value(raw, "tint"),
         hue=_grade_value(raw, "hue", 180),
         depth_scale=float(raw.get("depth_scale") if raw.get("depth_scale") is not None else 4),
+        depth_ease=_depth_ease(raw, 0),
         depth_edge=_depth_edge(raw),
         stereo_pack=_stereo_field(raw, "stereo_pack", {"", "lr", "tb"}),
         stereo_eye=_stereo_field(raw, "stereo_eye", {"", "lr", "rl"}),
         depth_source=_stereo_field(raw, "depth_source", {"", "raft", "defom"}),
-        depth_interpolate=bool(raw["depth_interpolate"]) if raw.get("depth_interpolate") is not None else True,
+        depth_interpolate=bool(raw["depth_interpolate"]) if raw.get("depth_interpolate") is not None else False,
         depth_stride=_depth_stride(session, raw),
         view_roll=_view_roll(raw),
         unique_on_device=bool(raw.get("unique_on_device")),
@@ -335,6 +359,8 @@ def _photo_from_zip(
             side_path.write_bytes(archive.read(side))
             photo.sidecar_path = str(side_path)
     _add_layers(session, photo, raw.get("layers") or [])
+    _take_layer_files(archive, source_name, folder, raw.get("layers") or [])
+    _apply_keyframes(session, photo, raw)
     photo.settings_hash = settings_hash(photo, list(photo.layers))
     if photo.depth_status != "done" and photo.media_type != "quilt":
         from app.services.jobs import enqueue
@@ -362,15 +388,33 @@ def _add_layers(session: Session, photo: Photo, layers: list) -> None:
                 bold=bool(raw.get("bold")),
                 italic=bool(raw.get("italic")),
                 align=raw.get("align") if raw.get("align") in {"left", "center", "right"} else "left",
+                valign=raw.get("valign") if raw.get("valign") in {"top", "middle", "bottom"} else "top",
                 radius=float(raw.get("radius") or 0),
                 rotation=min(max(float(raw.get("rotation") or 0), 0.0), 360.0),
+                asset=_layer_asset(raw),
+                fit=_layer_fit(raw),
                 depth=float(raw.get("depth") if raw.get("depth") is not None else 1),
+                thickness=0.0 if str(raw.get("kind") or "rect") == "image" else min(max(float(raw.get("thickness") or 0), 0.0), 1.0),
                 blend=bool(raw.get("blend")),
                 sliced=bool(raw.get("sliced")),
                 enabled=bool(raw.get("enabled", True)),
             )
         )
     session.flush()
+
+
+def _export_keyframes(photo: Photo):
+    from app.services.keyframes import export_keyframes
+
+    return export_keyframes(photo)
+
+
+def _apply_keyframes(session: Session, photo: Photo, raw: dict) -> None:
+    from app.services.keyframes import clamp_interval, replace_keyframes
+
+    photo.keyframes_enabled = bool(raw.get("keyframes_enabled"))
+    photo.keyframe_interval = clamp_interval(raw.get("keyframe_interval") if raw.get("keyframe_interval") is not None else 1)
+    replace_keyframes(session, photo, raw.get("keyframes") or [], list(photo.layers))
 
 
 def _layer_dict(layer: Layer) -> dict:
@@ -388,14 +432,56 @@ def _layer_dict(layer: Layer) -> dict:
         "bold": layer.bold,
         "italic": layer.italic,
         "align": layer.align,
+        "valign": getattr(layer, "valign", None) or "top",
         "radius": layer.radius,
         "rotation": layer.rotation,
+        "asset": getattr(layer, "asset", None) or "",
+        "fit": getattr(layer, "fit", None) or "",
         "depth": layer.depth,
+        "thickness": float(getattr(layer, "thickness", 0) or 0),
         "blend": layer.blend,
         "sliced": layer.sliced,
         "enabled": layer.enabled,
         "order": layer.sort_order,
     }
+
+
+def _layer_asset(raw: dict) -> str:
+    asset = str(raw.get("asset") or "").strip().lower()
+    if str(raw.get("kind") or "") != "image" or not ASSET_NAME.fullmatch(asset):
+        return ""
+    return asset
+
+
+def _layer_fit(raw: dict) -> str:
+    if str(raw.get("kind") or "") != "image":
+        return ""
+    return "cover" if raw.get("fit") == "cover" else "contain"
+
+
+def _copy_layer_assets(source: Path, folder: Path, layers: list) -> None:
+    if not source.is_dir():
+        return
+    for raw in layers:
+        asset = _layer_asset(raw)
+        file = source / asset
+        if asset and file.is_file():
+            dest = folder / "layers" / asset
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            copy_file(file, dest)
+
+
+def _take_layer_files(archive: zipfile.ZipFile, source_name: str, folder: Path, layers: list) -> None:
+    parent = str(Path(source_name).parent).replace("\\", "/")
+    prefix = f"{parent}/layers/" if parent and parent != "." else "layers/"
+    names = {name.replace("\\", "/") for name in archive.namelist()}
+    for raw in layers:
+        asset = _layer_asset(raw)
+        packed = f"{prefix}{asset}"
+        if asset and packed in names:
+            dest = folder / "layers" / asset
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(archive.read(packed))
 
 
 def _add(archive: zipfile.ZipFile, name: str, data: bytes) -> None:

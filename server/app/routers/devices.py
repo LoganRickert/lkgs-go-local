@@ -3,13 +3,13 @@
 import json
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app.deps import require_auth
-from app.models import Activity, Device
+from app.models import Activity, Device, DeviceFile, Job
 from app.serialize import activity_feed, device_out
 from app.services.diagnostics import show_info
 from app.services.discovery import add_manual, scan
@@ -125,6 +125,60 @@ def reboot_device(device_id: int, body: InfoConfirm, session: Session = Depends(
         )
     )
     return {"ok": reply.ok, "ack": reply.ack}
+
+
+@router.post("/{device_id}/currently-playing")
+def sync_currently_playing(device_id: int, session: Session = Depends(require_auth)) -> dict:
+    from app.services.jobs import enqueue
+
+    device = _device(session, device_id)
+    job = enqueue(session, "pin", device_id=device.id, message="Queued")
+    return {"job_id": job.id}
+
+
+@router.post("/{device_id}/calibration")
+async def upload_calibration(
+    device_id: int,
+    file: UploadFile = File(...),
+    session: Session = Depends(require_auth),
+) -> dict:
+    from app.services.lenticular import parse_calibration
+
+    device = _device(session, device_id)
+    raw = await file.read()
+    if len(raw) > 1_000_000:
+        raise HTTPException(status_code=400, detail="Calibration file is too large")
+    try:
+        text = raw.decode("utf-8")
+        parsed = json.loads(text)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Calibration file is not valid JSON") from exc
+    if parse_calibration(parsed) is None:
+        raise HTTPException(status_code=400, detail="Calibration file is not a Go visual.json")
+    device.calibration_json = text.strip()
+    return device_out(session, device)
+
+
+@router.delete("/{device_id}/calibration")
+def clear_calibration(device_id: int, session: Session = Depends(require_auth)) -> dict:
+    device = _device(session, device_id)
+    device.calibration_json = None
+    return device_out(session, device)
+
+
+@router.delete("/{device_id}")
+def delete_device(device_id: int, session: Session = Depends(require_auth)) -> dict:
+    device = _device(session, device_id)
+    active = session.scalar(
+        select(Job.id).where(Job.device_id == device.id, Job.status.in_(("queued", "running")))
+    )
+    if active is not None:
+        raise HTTPException(status_code=409, detail="Wait for the send to finish")
+    session.execute(delete(DeviceFile).where(DeviceFile.device_id == device.id))
+    session.execute(delete(Activity).where(Activity.device_id == device.id))
+    session.execute(update(Job).where(Job.device_id == device.id).values(device_id=None))
+    session.delete(device)
+    return {"ok": True}
 
 
 @router.post("/{device_id}/playback")

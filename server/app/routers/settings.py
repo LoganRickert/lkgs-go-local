@@ -18,10 +18,14 @@ class SettingsIn(BaseModel):
     depth_model: str | None = None
     default_depth: float | None = None
     default_video_depth: float | None = None
+    default_depth_ease: float | None = None
+    default_video_depth_ease: float | None = None
+    default_unique_on_device: bool | None = None
     video_preset: str | None = None
     video_crf: int | None = None
     video_fps: int | None = None
     video_storage_bytes: int | None = None
+    renders_paused: bool | None = None
     passphrase: str | None = None
     clear_passphrase: bool = False
 

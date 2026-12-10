@@ -21,10 +21,14 @@ DEFAULTS: dict[str, Any] = {
     "depth_model": "small",
     "default_depth": 75.0,
     "default_video_depth": 40.0,
+    "default_depth_ease": 0.0,
+    "default_video_depth_ease": 0.0,
+    "default_unique_on_device": False,
     "video_preset": "2k",
     "video_crf": 23,
     "video_fps": 24,
     "video_storage_bytes": 10 * 1024 * 1024 * 1024,
+    "renders_paused": False,
 }
 
 MODEL_IDS = {
@@ -77,10 +81,14 @@ def public_settings(values: dict[str, Any] | None = None) -> dict[str, Any]:
         "depth_model": source["depth_model"],
         "default_depth": float(source["default_depth"]),
         "default_video_depth": float(source["default_video_depth"]),
+        "default_depth_ease": float(source["default_depth_ease"]),
+        "default_video_depth_ease": float(source["default_video_depth_ease"]),
+        "default_unique_on_device": bool(source.get("default_unique_on_device")),
         "video_preset": source["video_preset"],
         "video_crf": int(source["video_crf"]),
         "video_fps": int(source["video_fps"]),
         "video_storage_bytes": int(source["video_storage_bytes"]),
+        "renders_paused": bool(source.get("renders_paused")),
         "passphrase_enabled": bool(source.get("passphrase_hash")),
     }
 
@@ -167,6 +175,12 @@ def _validate(key: str, value: Any, current: dict[str, Any]) -> Any:
             label = "Default Video Depth" if key == "default_video_depth" else "Default Photo Depth"
             raise ValueError(f"{label} must be from 0 to 200")
         return number
+    if key in {"default_depth_ease", "default_video_depth_ease"}:
+        number = float(value)
+        if number < 0 or number > 1:
+            label = "Default Video Depth Ease" if key == "default_video_depth_ease" else "Default Photo Depth Ease"
+            raise ValueError(f"{label} must be from 0 to 1")
+        return number
     if key == "advertise_host":
         return str(value or "").strip()
     if key == "video_crf":
@@ -179,6 +193,8 @@ def _validate(key: str, value: Any, current: dict[str, Any]) -> Any:
         if number < 1 or number > 60:
             raise ValueError("Video frame rate must be from 1 to 60")
         return number
+    if key in {"renders_paused", "default_unique_on_device"}:
+        return bool(value)
     if key == "video_storage_bytes":
         number = int(value)
         if number < 1024 * 1024 * 1024:

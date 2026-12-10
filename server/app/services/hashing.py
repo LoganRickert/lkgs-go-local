@@ -5,6 +5,7 @@ import json
 from typing import Any
 
 from app.models import Layer, Photo
+from app.services.keyframes import parsed_keyframes
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -38,6 +39,11 @@ def settings_payload(photo: Photo, layers: list[Layer]) -> dict[str, Any]:
         "tint": round(float(getattr(photo, "tint", 0) or 0), 4),
         "hue": round(float(getattr(photo, "hue", 0) or 0), 4),
         "depth_scale": round(float(photo.depth_scale), 4),
+        **(
+            {"depth_ease": round(float(getattr(photo, "depth_ease", 0) or 0), 4)}
+            if abs(float(getattr(photo, "depth_ease", 0) or 0)) > 0.001
+            else {}
+        ),
         "depth_edge": getattr(photo, "depth_edge", None) or "",
         "output_format": photo.output_format,
         "clip_start": round(float(getattr(photo, "clip_start", 0) or 0), 3),
@@ -51,7 +57,7 @@ def settings_payload(photo: Photo, layers: list[Layer]) -> dict[str, Any]:
         "audio_gain_db": round(float(-25 if getattr(photo, "audio_gain_db", None) is None else photo.audio_gain_db), 1),
         **(
             {
-                "depth_interpolate": bool(getattr(photo, "depth_interpolate", True)),
+                "depth_interpolate": bool(getattr(photo, "depth_interpolate", False)),
                 "depth_stride": int(getattr(photo, "depth_stride", 12) or 12),
             }
             if photo.media_type == "video"
@@ -66,6 +72,7 @@ def settings_payload(photo: Photo, layers: list[Layer]) -> dict[str, Any]:
             if getattr(photo, "stereo_pack", None)
             else {}
         ),
+        **_keyframe_payload(photo),
         "layers": [
             {
                 "kind": layer.kind,
@@ -81,17 +88,55 @@ def settings_payload(photo: Photo, layers: list[Layer]) -> dict[str, Any]:
                 "bold": bool(getattr(layer, "bold", False)),
                 "italic": bool(getattr(layer, "italic", False)),
                 "align": getattr(layer, "align", None) or "left",
+                **({} if (getattr(layer, "valign", None) or "top") == "top" else {"valign": layer.valign}),
                 "radius": round(float(getattr(layer, "radius", 0) or 0), 4),
                 "rotation": round(float(getattr(layer, "rotation", 0) or 0), 4),
                 "depth": round(float(layer.depth), 4),
+                **(
+                    {"thickness": round(float(getattr(layer, "thickness", 0) or 0), 4)}
+                    if abs(float(getattr(layer, "thickness", 0) or 0)) > 0.0001
+                    else {}
+                ),
                 "blend": bool(layer.blend),
-                "sliced": bool(getattr(layer, "sliced", False)),
                 "enabled": bool(layer.enabled),
                 "order": layer.sort_order,
+                **_image_payload(layer),
             }
             for layer in layers
             if layer.enabled
         ],
+    }
+
+
+def _image_payload(layer: Layer) -> dict[str, Any]:
+    """Only an image layer carries a file. Other layers keep their old hash."""
+
+    if layer.kind != "image":
+        return {}
+    fit = getattr(layer, "fit", None) or "contain"
+    if fit not in {"contain", "cover"}:
+        fit = "contain"
+    return {"asset": getattr(layer, "asset", None) or "", "fit": fit}
+
+
+def _keyframe_payload(photo: Photo) -> dict[str, Any]:
+    """Omitted while keyframes are off, so an existing video keeps its hash."""
+
+    if not getattr(photo, "keyframes_enabled", False):
+        return {}
+    rows = []
+    for row in parsed_keyframes(photo):
+        rows.append(
+            {
+                "time": round(float(row["time"]), 3),
+                "framing": row["framing"],
+                "layers": row["layers"],
+            }
+        )
+    return {
+        "keyframes_enabled": True,
+        "keyframe_interval": round(float(getattr(photo, "keyframe_interval", 1) or 1), 4),
+        "keyframes": rows,
     }
 
 

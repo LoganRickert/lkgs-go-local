@@ -1,14 +1,19 @@
 import { Box, Clapperboard, Download, Image as ImageIcon, Loader2, Maximize, Monitor, MoveHorizontal, RotateCcw, RotateCw, Save } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, type Layer, type Photo, type Playlist } from "../api";
 import type { Grade } from "../grade";
-import { isVr180 } from "../project";
+import { stereoEye, widthZoomFactor } from "../frame";
+import { isVr180, vrScreenZoom } from "../project";
 import { DepthView } from "../components/DepthView";
+import { KeyframeApply } from "../components/KeyframeApply";
+import { EditorHelp, PanelHeading, type EditorSection } from "../components/SectionHelp";
 import { SendMeter } from "../components/SendMeter";
 import { GoCanvas } from "../components/GoCanvas";
 import { LayerCard } from "../components/LayerCard";
 import { SecondsInput, WholeNumberInput } from "../components/SecondsInput";
+import { applyChecked, clearFraming, clearLayer, dropKeyframe, fieldsFor, framingSet, keyframesForSave, layerKey, layerSet, overlayKeyframe, writeFraming, writeLayer } from "../keyframes";
+import { placedImageBox } from "../layerDraw";
 import { useStatus } from "../status";
 
 const RENDER_KINDS = new Set(["depth", "quilt", "video"]);
@@ -33,6 +38,13 @@ function videoWaitText(
   if (frame) return `Waiting. ${frame}`;
   if (line) return `Waiting, ${line}`;
   return "Waiting to Render";
+}
+
+function startKeyframeIndex(start: number, interval: number, duration: number): number {
+  const step = Math.min(3600, Math.max(0.1, interval || 1));
+  let index = Math.max(0, Math.floor(Math.max(0, start) / step));
+  if (duration > 0) index = Math.min(index, Math.floor(duration / step));
+  return index;
 }
 
 function defaultFrameSkip(fps: number): number {
@@ -61,9 +73,14 @@ const emptyLayer = (kind: Layer["kind"]): Layer => ({
   bold: false,
   italic: false,
   align: "left",
+  valign: "top",
   radius: 0,
   rotation: 0,
+  asset: "",
+  fit: "contain",
+  image_url: "",
   depth: 1,
+  thickness: kind === "image" ? 0 : 0.1,
   blend: false,
   sliced: false,
   enabled: true,
@@ -75,6 +92,8 @@ export function EditorPage() {
   const id = Number(params.id);
   const deleteDialog = useRef<HTMLDialogElement>(null);
   const playlistDialog = useRef<HTMLDialogElement>(null);
+  const resetOneDialog = useRef<HTMLDialogElement>(null);
+  const resetAllDialog = useRef<HTMLDialogElement>(null);
   const [photo, setPhoto] = useState<Photo | null>(null);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [devices, setDevices] = useState<{ id: number; label: string }[]>([]);
@@ -82,11 +101,16 @@ export function EditorPage() {
   const [image, setImage] = useState<HTMLImageElement | null>(null);
   const [depth, setDepth] = useState<HTMLImageElement | null>(null);
   const [show3d, setShow3d] = useState(false);
+  const [help, setHelp] = useState<EditorSection | null>(null);
+  const [keyframeIndex, setKeyframeIndex] = useState(0);
+  const [applyOpen, setApplyOpen] = useState(false);
+  const keyframePhoto = useRef(0);
   const [showFocus, setShowFocus] = useState(true);
   const [activeLayer, setActiveLayer] = useState<number | null>(null);
+  const [addingImage, setAddingImage] = useState(false);
+  const imageFileRef = useRef<HTMLInputElement>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<"" | "save" | "render" | "display" | "rotate" | "audio" | "depth">("");
-  const [syncDisplay, setSyncDisplay] = useState(false);
   const [showVr, setShowVr] = useState(false);
   const [playlistQuery, setPlaylistQuery] = useState("");
   const [playlistDraft, setPlaylistDraft] = useState<number[]>([]);
@@ -97,12 +121,14 @@ export function EditorPage() {
   const [videoFps, setVideoFps] = useState<number | null>(null);
   const [phase, setPhase] = useState("");
   const [sendProgress, setSendProgress] = useState<{ sent: number; total: number } | null>(null);
+  const [resumeSend, setResumeSend] = useState<{ jobId: number; message: string; sent: number; total: number } | null>(null);
   const [renderMessage, setRenderMessage] = useState("");
   const [renderJobId, setRenderJobId] = useState<number | null>(null);
   const [renderPhase, setRenderPhase] = useState("");
   const activeJob = useRef<number | null>(null);
   const cancelRequested = useRef(false);
   const saving = useRef(false);
+  const resumeCancelling = useRef(false);
   const setStatus = useStatus();
 
   useEffect(() => {
@@ -195,7 +221,61 @@ export function EditorPage() {
   }, [id, photo?.id, photo?.media_type, photo?.video_status]);
 
   useEffect(() => {
-    if (!photo?.portrait_url) return;
+    if (busy === "display") return;
+    let cancel = false;
+    const look = () => {
+      api.jobs(true).then(async (jobs) => {
+        if (cancel) return;
+        const match = jobs.find((job) => job.photo_id === id && (job.kind === "display" || job.kind === "sync") && (job.status === "queued" || job.status === "running"));
+        if (!match) {
+          resumeCancelling.current = false;
+          setResumeSend(null);
+          return;
+        }
+        const job = await api.job(match.id);
+        if (cancel) return;
+        if (job.status !== "queued" && job.status !== "running") {
+          resumeCancelling.current = false;
+          setResumeSend(null);
+          return;
+        }
+        setResumeSend({
+          jobId: job.id,
+          message: resumeCancelling.current ? "Cancelling" : (job.message || "Sending"),
+          sent: job.sent_bytes ?? 0,
+          total: job.total_bytes ?? 0,
+        });
+      }).catch(() => undefined);
+    };
+    look();
+    const timer = window.setInterval(look, 1000);
+    return () => {
+      cancel = true;
+      window.clearInterval(timer);
+    };
+  }, [id, busy]);
+
+  useEffect(() => {
+    if (!photo || photo.media_type !== "video") return;
+    if (keyframePhoto.current === photo.id) return;
+    keyframePhoto.current = photo.id;
+    const step = photo.keyframe_interval > 0 ? photo.keyframe_interval : 1;
+    setKeyframeIndex(Math.max(0, Math.floor((photo.clip_start || 0) / step)));
+  }, [photo]);
+
+  const keyOn = photo?.media_type === "video" && photo.keyframes_enabled === true;
+  const keyInterval = Math.min(3600, Math.max(0.1, photo?.keyframe_interval || 1));
+  const stepTime = Math.max(0, keyframeIndex) * keyInterval;
+  const clipStart = Math.max(0, photo?.clip_start ?? 0);
+  const sourceDuration = Math.max(0, photo?.source_duration ?? 0);
+  const clipEndField = photo?.clip_end ?? 0;
+  const clipEnd = clipEndField > clipStart
+    ? (sourceDuration > 0 ? Math.min(clipEndField, sourceDuration) : clipEndField)
+    : (sourceDuration > clipStart ? sourceDuration : clipStart);
+  const shown = useMemo(() => (photo && keyOn ? overlayKeyframe(photo, stepTime) : photo), [photo, keyOn, stepTime]);
+
+  useEffect(() => {
+    if (!photo?.portrait_url || keyOn) return;
     let cancel = false;
     loadImage(photo.portrait_url).then((img) => {
       if (!cancel) setImage(img);
@@ -208,7 +288,28 @@ export function EditorPage() {
     return () => {
       cancel = true;
     };
-  }, [photo?.portrait_url, photo?.depth_url]);
+  }, [photo?.portrait_url, photo?.depth_url, keyOn]);
+
+  useEffect(() => {
+    if (!photo || !keyOn) return;
+    let cancel = false;
+    const imageUrl = `/api/photos/${photo.id}/keyframe-still?time=${encodeURIComponent(stepTime)}&part=image`;
+    const depthUrl = `/api/photos/${photo.id}/keyframe-still?time=${encodeURIComponent(stepTime)}&part=depth`;
+    setDepth(null);
+    loadImage(imageUrl)
+      .then((img) => {
+        if (cancel) return null;
+        setImage(img);
+        return loadImage(depthUrl);
+      })
+      .then((img) => {
+        if (!cancel && img) setDepth(img);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancel = true;
+    };
+  }, [photo?.id, keyOn, stepTime]);
 
   useEffect(() => {
     if (photo?.media_type !== "video" || (photo.source_duration ?? 0) > 0) return;
@@ -234,6 +335,15 @@ export function EditorPage() {
   }, [id, photo?.media_type, photo?.source_duration]);
 
   const depthMax = 200;
+  const framingVr = Boolean(image && photo && isVr180(image.naturalWidth, image.naturalHeight, photo.stereo_pack || ""));
+  const eye = image ? stereoEye(image.naturalWidth, image.naturalHeight, photo?.stereo_pack || "", photo?.stereo_eye || "") : null;
+  const framingFactor = !image
+    ? 1
+    : framingVr
+      ? vrScreenZoom()
+      : widthZoomFactor(eye?.w ?? image.naturalWidth, eye?.h ?? image.naturalHeight);
+  const zoomNow = (shown?.zoom ?? photo?.zoom ?? 1) * (photo?.fit_mode === "cover" ? framingFactor : 1);
+  const screenZoom = Math.max(framingFactor, 1);
   const uploadedQuilt = photo?.media_type === "quilt";
   const showVideoProgress = photo?.media_type === "video" && (photo.video_status === "rendering" || busy === "render");
   const waiting = photo && !uploadedQuilt && photo.depth_status !== "done" && (photo.depth_status === "failed" || !showVideoProgress);
@@ -250,6 +360,77 @@ export function EditorPage() {
 
   function update(patch: Partial<Photo>) {
     setPhoto({ ...photo!, ...patch });
+  }
+
+  const frame = shown ?? photo;
+
+  function editFraming(patch: Partial<Pick<Photo, "zoom" | "focus" | "pan_x" | "pan_y" | "view_roll" | "depth_scale" | "depth_ease">>) {
+    if (!photo) return;
+    if (photo.media_type === "video" && photo.keyframes_enabled) {
+      const numeric: Record<string, number> = {};
+      for (const [name, value] of Object.entries(patch)) {
+        if (typeof value === "number") numeric[name] = value;
+      }
+      setPhoto({ ...photo, keyframes: writeFraming(photo.keyframes ?? [], stepTime, numeric) });
+      return;
+    }
+    update(patch);
+  }
+
+  function setZoom(nextZoom: number, center = false) {
+    if (!photo) return;
+    const factor = photo.fit_mode === "cover" ? framingFactor : 1;
+    const scaled = Math.abs(factor - 1) < 1e-6
+      ? photo
+      : {
+          ...photo,
+          zoom: photo.zoom * factor,
+          keyframes: (photo.keyframes ?? []).map((row) => {
+            if (!Object.prototype.hasOwnProperty.call(row.framing, "zoom")) return row;
+            const value = Number(row.framing.zoom);
+            if (!Number.isFinite(value)) return row;
+            return { ...row, framing: { ...row.framing, zoom: value * factor } };
+          }),
+        };
+    const zoom = Math.min(Math.max(nextZoom, 0.05), Math.max(4, screenZoom * 4, nextZoom));
+    const base = { ...scaled, fit_mode: "width" as const };
+    const fields: Record<string, number> = { zoom };
+    if (center) {
+      fields.pan_x = 0;
+      fields.pan_y = 0;
+    }
+    if (base.media_type === "video" && base.keyframes_enabled) {
+      setPhoto({ ...base, keyframes: writeFraming(base.keyframes ?? [], stepTime, fields) });
+      return;
+    }
+    setPhoto({ ...base, ...fields });
+  }
+
+  function onApplyKeyframe(direction: "left" | "right" | "all", checked: Set<string>) {
+    if (!photo) return;
+    const framing: Record<string, number | string | boolean> = {};
+    const layers: Record<string, Record<string, number | string | boolean>> = {};
+    for (const id of checked) {
+      if (id.startsWith("framing:")) {
+        const name = id.slice("framing:".length) as keyof Photo;
+        const value = frame[name];
+        if (typeof value === "number" || typeof value === "string" || typeof value === "boolean") framing[name] = value;
+        continue;
+      }
+      const match = /^layer:(.+):([^:]+)$/.exec(id);
+      if (!match) continue;
+      const key = match[1];
+      const name = match[2];
+      const index = photo.layers.findIndex((layer, item) => layerKey(layer, item) === key);
+      const source = frame.layers[index];
+      if (!source) continue;
+      const value = source[name as keyof Layer];
+      if (typeof value === "number" || typeof value === "string" || typeof value === "boolean") {
+        layers[key] = { ...(layers[key] ?? {}), [name]: value };
+      }
+    }
+    setPhoto({ ...photo, keyframes: applyChecked(photo.keyframes ?? [], stepTime, { framing, layers }, direction) });
+    setApplyOpen(false);
   }
 
   function openPlaylists() {
@@ -330,6 +511,24 @@ export function EditorPage() {
         setStatus("Cancelled");
         setPhase("");
       }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Cancel failed";
+      setError(message);
+      setStatus(message);
+    }
+  }
+
+  async function onCancelResume() {
+    if (!resumeSend) return;
+    const jobId = resumeSend.jobId;
+    resumeCancelling.current = true;
+    setResumeSend({ ...resumeSend, message: "Cancelling" });
+    setStatus("Cancelling");
+    try {
+      await api.cancelJob(jobId);
+      setResumeSend(null);
+      setStatus("Cancelled");
+      setPhase("");
     } catch (err) {
       const message = err instanceof Error ? err.message : "Cancel failed";
       setError(message);
@@ -427,7 +626,7 @@ export function EditorPage() {
       }
       setPhase("Rendering");
       setStatus("Rendering");
-      const job = await api.render(id);
+      const job = await api.render(id, deviceId);
       activeJob.current = job.job_id;
       const outcome = await waitForJob(job.job_id, 6 * 60 * 60 * 1000);
       activeJob.current = null;
@@ -485,7 +684,7 @@ export function EditorPage() {
     }
   }
 
-  async function onDisplay() {
+  async function onDisplay(playlist = false) {
     setBusy("display");
     setError("");
     cancelRequested.current = false;
@@ -513,10 +712,14 @@ export function EditorPage() {
       }
       setPhase("Syncing");
       setStatus("Syncing");
-      const job = await api.displayPhoto(id, deviceId, syncDisplay);
+      const job = await api.displayPhoto(id, deviceId, playlist);
       activeJob.current = job.job_id;
       const outcome = await waitForJob(job.job_id, 360000);
-      const shown = photo?.media_type === "video" ? "Video is on the device" : "Photo is on the device";
+      const shown = playlist
+        ? "Playlist is on the device"
+        : photo?.media_type === "video"
+          ? "Video is on the device"
+          : "Photo is on the device";
       setStatus(outcome === "cancelled" ? "Cancelled" : shown);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Sync failed";
@@ -530,7 +733,7 @@ export function EditorPage() {
     }
   }
 
-  async function onDisplayFrame() {
+  async function onDisplayFrame(playlist = false) {
     setBusy("display");
     setError("");
     cancelRequested.current = false;
@@ -554,10 +757,10 @@ export function EditorPage() {
       }
       setPhase("Syncing");
       setStatus("Syncing");
-      const job = await api.displayPhoto(id, deviceId, syncDisplay, true);
+      const job = await api.displayPhoto(id, deviceId, playlist, true);
       activeJob.current = job.job_id;
       const outcome = await waitForJob(job.job_id, 360000);
-      setStatus(outcome === "cancelled" ? "Cancelled" : "Photo is on the device");
+      setStatus(outcome === "cancelled" ? "Cancelled" : playlist ? "Playlist is on the device" : "Photo is on the device");
     } catch (err) {
       const message = err instanceof Error ? err.message : "Sync failed";
       setError(message);
@@ -653,46 +856,47 @@ export function EditorPage() {
                 image={image}
                 depth={depth}
                 fitMode={photo.fit_mode}
-                panX={photo.pan_x}
-                panY={photo.pan_y}
-                zoom={photo.zoom}
-                focus={photo.focus}
+                panX={frame.pan_x}
+                panY={frame.pan_y}
+                zoom={frame.zoom}
+                focus={frame.focus}
                 showFocus={showFocus}
-                depthScale={photo.depth_scale}
+                depthScale={frame.depth_scale}
+                depthEase={frame.depth_ease ?? 0}
                 depthEdge={photo.depth_edge || ""}
                 stereoPack={photo.stereo_pack || ""}
                 stereoEye={photo.stereo_eye || ""}
-                viewRoll={photo.view_roll ?? 0}
+                viewRoll={frame.view_roll ?? 0}
                 grade={photoGrade(photo)}
-                layers={photo.layers}
+                layers={frame.layers}
               />
             ) : (
               <GoCanvas
                 image={image}
                 depth={depth}
                 fitMode={photo.fit_mode}
-                panX={photo.pan_x}
-                panY={photo.pan_y}
-                zoom={photo.zoom}
-                focus={photo.focus}
+                panX={frame.pan_x}
+                panY={frame.pan_y}
+                zoom={frame.zoom}
+                focus={frame.focus}
                 showFocus={showFocus}
                 grade={photoGrade(photo)}
                 stereoPack={photo.stereo_pack || ""}
                 stereoEye={photo.stereo_eye || ""}
-                viewRoll={photo.view_roll ?? 0}
-                layers={photo.layers}
+                viewRoll={frame.view_roll ?? 0}
+                layers={frame.layers}
                 activeLayer={activeLayer}
                 onLayerChange={updateLayer}
-                onPan={(pan_x, pan_y) => update({ pan_x, pan_y })}
+                onPan={(pan_x, pan_y) => editFraming({ pan_x, pan_y })}
               />
             )}
           </div>
           <div className="segment">
-            <button type="button" className="secondary" title="Fit the photo to the height of the tile." aria-pressed={photo.fit_mode === "cover"} onClick={() => update({ fit_mode: "cover" })}>
+            <button type="button" className="secondary" title="Set Zoom so the photo fills the tile, and center X and Y." aria-pressed={Math.abs(zoomNow - screenZoom) < 0.02} onClick={() => setZoom(screenZoom, true)}>
               <Maximize size={18} strokeWidth={1.75} aria-hidden="true" />
               <span className="tip">Fit to Screen</span>
             </button>
-            <button type="button" className="secondary" title="Fit the photo to the width of the tile." aria-pressed={photo.fit_mode === "width"} onClick={() => update({ fit_mode: "width" })}>
+            <button type="button" className="secondary" title="Set Zoom to 1 and center X and Y. The photo fits the width of the tile." aria-pressed={Math.abs(zoomNow - 1) < 0.02} onClick={() => setZoom(1, true)}>
               <MoveHorizontal size={18} strokeWidth={1.75} aria-hidden="true" />
               <span className="tip">Fit to Width</span>
             </button>
@@ -705,12 +909,34 @@ export function EditorPage() {
               <span className="tip">3D View</span>
             </button>
           </div>
+          {keyOn && (
+            <div className="frame-step">
+              <button
+                type="button"
+                className="secondary"
+                title="Show the previous keyframe."
+                disabled={stepTime <= clipStart + 0.0005}
+                onClick={() => setKeyframeIndex((current) => Math.max(0, current - 1))}
+              >
+                Left Frame
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                title="Show the next keyframe."
+                disabled={stepTime + keyInterval > clipEnd + 0.0005}
+                onClick={() => setKeyframeIndex((current) => current + 1)}
+              >
+                Right Frame
+              </button>
+            </div>
+          )}
         </div>
         )}
         <div className="page-stack">
           <h1 className="editor-heading">{photo.title || "Edit Photo"}</h1>
           <section className="panel" aria-labelledby="output-heading">
-            <h2 id="output-heading">Output</h2>
+            <PanelHeading id="output-heading" title="Output" onHelp={() => setHelp("output")} />
             <div className="page-stack">
               <div className="actions">
                 <button
@@ -732,7 +958,7 @@ export function EditorPage() {
                 {photo.media_type === "video" && (
                   <button
                     type="button"
-                    title="Render the video that is sent to the device."
+                    title="Render the video for the selected device. A valid calibration on that device is baked into the frames."
                     onClick={onRender}
                     disabled={busy !== ""}
                     aria-busy={busy === "render"}
@@ -792,25 +1018,50 @@ export function EditorPage() {
                         className="secondary"
                         title="Sync this frame to the device now."
                         onClick={() => void onDisplayFrame()}
-                        disabled={busy !== "" || photo.depth_status !== "done"}
-                        aria-busy={busy === "display"}
+                        disabled={busy !== "" || resumeSend !== null || photo.depth_status !== "done"}
+                        aria-busy={busy === "display" || resumeSend !== null}
                       >
                         Sync Photo
                       </button>
                     )}
-                    <button type="button" title={photo.media_type === "video" ? "Sync this video to the device now." : "Sync this photo to the device now."} onClick={onDisplay} disabled={busy !== ""} aria-busy={busy === "display"}>
+                    <button type="button" title={photo.media_type === "video" ? "Sync this video to the device now." : "Sync this photo to the device now."} onClick={() => void onDisplay()} disabled={busy !== "" || resumeSend !== null} aria-busy={busy === "display" || resumeSend !== null}>
                       {photo.media_type === "video" ? "Sync Video" : "Sync Photo"}
                     </button>
-                    <label className="checks">
-                      <input
-                        type="checkbox"
-                        title="Also send the playlist deck and the now playing file."
-                        checked={syncDisplay}
-                        onChange={(event) => setSyncDisplay(event.target.checked)}
-                        disabled={busy !== ""}
-                      />
-                      Sync Playlist
-                    </label>
+                    {photo.media_type === "video" ? (
+                      <>
+                        <button
+                          type="button"
+                          className="secondary"
+                          title="Upload a new deck that plays this frame. The image and currentlyPlaying.json are not uploaded."
+                          onClick={() => void onDisplayFrame(true)}
+                          disabled={busy !== "" || resumeSend !== null || photo.depth_status !== "done"}
+                          aria-busy={busy === "display" || resumeSend !== null}
+                        >
+                          Sync Playlist Photo
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary"
+                          title="Upload a new deck that plays this video. The video and currentlyPlaying.json are not uploaded."
+                          onClick={() => void onDisplay(true)}
+                          disabled={busy !== "" || resumeSend !== null}
+                          aria-busy={busy === "display" || resumeSend !== null}
+                        >
+                          Sync Playlist Video
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="secondary"
+                        title="Upload a new deck that plays this photo. The photo and currentlyPlaying.json are not uploaded."
+                        onClick={() => void onDisplay(true)}
+                        disabled={busy !== "" || resumeSend !== null}
+                        aria-busy={busy === "display" || resumeSend !== null}
+                      >
+                        Sync Playlist
+                      </button>
+                    )}
                   </div>
                   {photo.media_type === "video" && (
                     <p className="label-row">
@@ -839,6 +1090,20 @@ export function EditorPage() {
                     )}
                   </div>
                   {sendProgress && <SendMeter sent={sendProgress.sent} total={sendProgress.total} />}
+                </div>
+              )}
+              {busy !== "display" && resumeSend && (
+                <div className="working-stack">
+                  <div className="working-row">
+                    <p className="notice working" role="status">
+                      <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />
+                      {resumeSend.message}
+                    </p>
+                    <button type="button" className="secondary" title="Stop this send." onClick={() => void onCancelResume()}>
+                      Cancel
+                    </button>
+                  </div>
+                  {resumeSend.total > 0 && <SendMeter sent={resumeSend.sent} total={resumeSend.total} />}
                 </div>
               )}
               {error && <p className="error" role="alert">{error}</p>}
@@ -875,8 +1140,84 @@ export function EditorPage() {
             </div>
           )}
           {photo.duplicate_of && <p className="panel muted">Matches photo {photo.duplicate_of}</p>}
+          {photo.media_type === "video" && !uploadedQuilt && (
+            <section className="panel" aria-labelledby="keyframes-heading">
+              <PanelHeading id="keyframes-heading" title="Keyframes" onHelp={() => setHelp("keyframes")} />
+              <div className="fields">
+                <label className="checks">
+                  <input
+                    type="checkbox"
+                    checked={photo.keyframes_enabled === true}
+                    onChange={(event) => update({ keyframes_enabled: event.target.checked })}
+                  />
+                  Use Keyframes
+                </label>
+                {photo.keyframes_enabled === true && (
+                  <>
+                    <label>
+                      Interval (seconds)
+                      <input
+                        type="number"
+                        min={0.1}
+                        max={3600}
+                        step={0.1}
+                        value={keyInterval}
+                        onChange={(event) => {
+                          const next = Number(event.target.value);
+                          if (!Number.isFinite(next)) return;
+                          update({ keyframe_interval: Math.min(3600, Math.max(0.1, next)) });
+                        }}
+                      />
+                    </label>
+                    <label>
+                      Keyframe
+                      <input
+                        type="number"
+                        min={0}
+                        max={(photo.source_duration ?? 0) > 0 ? Math.floor(photo.source_duration / keyInterval) : undefined}
+                        step={1}
+                        value={keyframeIndex}
+                        onChange={(event) => {
+                          const next = Math.max(0, Math.round(Number(event.target.value) || 0));
+                          const duration = photo.source_duration ?? 0;
+                          const cap = duration > 0 ? Math.floor(duration / keyInterval) : next;
+                          setKeyframeIndex(Math.min(next, cap));
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="secondary"
+                      title="Copy checked values from this keyframe onto other saved keyframes."
+                      onClick={() => setApplyOpen(true)}
+                    >
+                      Apply a Current Setting to All Keyframes
+                    </button>
+                    <div className="actions keyframe-resets">
+                      <button
+                        type="button"
+                        className="secondary"
+                        title="Ask before deleting the saved keyframe at this time."
+                        onClick={() => resetOneDialog.current?.showModal()}
+                      >
+                        Reset Keyframe
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary"
+                        title="Ask before deleting every saved keyframe and returning to Start."
+                        onClick={() => resetAllDialog.current?.showModal()}
+                      >
+                        Reset All Keyframes
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </section>
+          )}
           {!uploadedQuilt && <section className="panel" aria-labelledby="framing-heading">
-            <h2 id="framing-heading">Framing</h2>
+            <PanelHeading id="framing-heading" title="Framing" onHelp={() => setHelp("framing")} />
             <div className="fields">
               <div className="actions">
                 {(image ? isVr180(image.naturalWidth, image.naturalHeight, photo.stereo_pack) : isVr180(photo.image_width, photo.image_height, photo.stereo_pack)) ? (
@@ -942,32 +1283,51 @@ export function EditorPage() {
                 !(image && isVr180(image.naturalWidth, image.naturalHeight, photo.stereo_pack)) && (
                   <p className="muted">The frame shows the left eye. That eye is square for a side by side pair.</p>
                 )}
-              <label>
-                <span className="label-row"><span>Size</span><span className="muted">{Math.max(photo.zoom, 1).toFixed(2)}</span></span>
-                <input type="range" min={1} max={4} step={0.05} value={Math.max(photo.zoom, 1)} onChange={(event) => update({ zoom: Number(event.target.value) })} />
-              </label>
-              <label>
-                <span className="label-row"><span>Focus</span><span className="muted">{photo.focus.toFixed(2)}</span></span>
-                <input type="range" min={0} max={1} step={0.01} value={photo.focus} onChange={(event) => update({ focus: Number(event.target.value) })} />
-              </label>
+              <KeyedField label="X Position" readout={signedPosition(frame.pan_x)} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "pan_x")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "pan_x") })}>
+                <input type="range" min={-1} max={1} step={0.01} value={Math.min(1, Math.max(-1, frame.pan_x))} onChange={(event) => editFraming({ pan_x: Number(event.target.value) })} />
+              </KeyedField>
+              <KeyedField label="Y Position" readout={signedPosition(frame.pan_y)} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "pan_y")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "pan_y") })}>
+                <input type="range" min={-1} max={1} step={0.01} value={Math.min(1, Math.max(-1, frame.pan_y))} onChange={(event) => editFraming({ pan_y: Number(event.target.value) })} />
+              </KeyedField>
+              <KeyedField label="Zoom" readout={zoomNow.toFixed(2)} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "zoom")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "zoom") })}>
+                <input
+                  type="range"
+                  min={zoomNow < 1 ? zoomNow : 1}
+                  max={Math.max(4, screenZoom * 4, zoomNow)}
+                  step={0.01}
+                  value={zoomNow}
+                  onChange={(event) => setZoom(Number(event.target.value))}
+                />
+              </KeyedField>
+              <KeyedField label="Focus" readout={frame.focus.toFixed(2)} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "focus")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "focus") })}>
+                <input type="range" min={0} max={1} step={0.01} value={frame.focus} onChange={(event) => editFraming({ focus: Number(event.target.value) })} />
+              </KeyedField>
               <label className="checks">
                 <input type="checkbox" checked={showFocus} onChange={(event) => setShowFocus(event.target.checked)} />
                 Show Focus
               </label>
-              <label>
-                <span className="label-row"><span>Depth</span><span className="muted">{Math.min(photo.depth_scale, depthMax).toFixed(1)}</span></span>
-                <input type="range" min={0} max={depthMax} step={0.1} value={Math.min(photo.depth_scale, depthMax)} onChange={(event) => update({ depth_scale: Number(event.target.value) })} />
-              </label>
+              <KeyedField label="Depth" readout={Math.min(frame.depth_scale, depthMax).toFixed(1)} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "depth_scale")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "depth_scale") })}>
+                <input type="range" min={0} max={depthMax} step={0.1} value={Math.min(frame.depth_scale, depthMax)} onChange={(event) => editFraming({ depth_scale: Number(event.target.value) })} />
+              </KeyedField>
+              <KeyedField label="Depth Ease" readout={(frame.depth_ease ?? 0) <= 0 ? "Off" : `${Math.round((frame.depth_ease ?? 0) * 100)}%`} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "depth_ease")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "depth_ease") })}>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={Math.min(1, Math.max(0, frame.depth_ease ?? 0))}
+                  onChange={(event) => editFraming({ depth_ease: Number(event.target.value) })}
+                />
+              </KeyedField>
               {(photo.stereo_pack === "lr" || photo.stereo_pack === "tb") && (
-                <label>
-                  <span className="label-row"><span>Rotation</span><span className="muted">{Math.round(photo.view_roll ?? 0)}°</span></span>
-                  <input type="range" min={-45} max={45} step={1} value={Math.min(45, Math.max(-45, photo.view_roll ?? 0))} onChange={(event) => update({ view_roll: Number(event.target.value) })} />
-                </label>
+                <KeyedField label="Rotation" readout={`${Math.round(frame.view_roll ?? 0)}°`} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "view_roll")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "view_roll") })}>
+                  <input type="range" min={-45} max={45} step={1} value={Math.min(45, Math.max(-45, frame.view_roll ?? 0))} onChange={(event) => editFraming({ view_roll: Number(event.target.value) })} />
+                </KeyedField>
               )}
             </div>
           </section>}
           <section className="panel" aria-labelledby="details-heading">
-            <h2 id="details-heading">Details</h2>
+            <PanelHeading id="details-heading" title="Details" onHelp={() => setHelp("details")} />
             <div className="fields">
               <label>
                 Title
@@ -1031,12 +1391,12 @@ export function EditorPage() {
                       <label className="checks">
                         <input
                           type="checkbox"
-                          checked={photo.depth_interpolate !== false}
+                          checked={photo.depth_interpolate === true}
                           onChange={(event) => update({ depth_interpolate: event.target.checked })}
                         />
                         Depth Interpolation
                       </label>
-                      {photo.depth_interpolate !== false && (
+                      {photo.depth_interpolate === true && (
                         <label>
                           Frame Skip
                           <WholeNumberInput
@@ -1169,7 +1529,7 @@ export function EditorPage() {
             </div>
           </section>
           {!uploadedQuilt && <section className="panel" aria-labelledby="adjustments-heading">
-            <h2 id="adjustments-heading">Adjustments</h2>
+            <PanelHeading id="adjustments-heading" title="Adjustments" onHelp={() => setHelp("adjustments")} />
             <div className="fields">
               {adjustmentFields.map((field) => (
                 <label key={field.key}>
@@ -1198,14 +1558,16 @@ export function EditorPage() {
             </div>
           </section>}
           {!uploadedQuilt && <section className="panel" aria-labelledby="layers-heading">
-            <h2 id="layers-heading">Layers</h2>
+            <PanelHeading id="layers-heading" title="Layers" onHelp={() => setHelp("layers")} />
             <div className="page-stack">
-              {photo.layers.map((layer, index) => (
+              {frame.layers.map((layer, index) => (
                 <LayerCard
-                  key={index}
+                  key={layer.id ?? layer.localKey ?? index}
                   layer={readyLayer(layer)}
                   active={activeLayer === index}
                   onChange={(patch) => updateLayer(index, patch)}
+                  fieldSet={keyOn ? (name) => layerSet(photo.keyframes ?? [], stepTime, layerKey(photo.layers[index] ?? layer, index), name) : undefined}
+                  onClearField={keyOn ? (name) => update({ keyframes: clearLayer(photo.keyframes ?? [], stepTime, layerKey(photo.layers[index] ?? layer, index), name) }) : undefined}
                   onActive={() => {
                     if (activeLayer === index) {
                       setActiveLayer(null);
@@ -1214,6 +1576,7 @@ export function EditorPage() {
                     setActiveLayer(index);
                     setShow3d(false);
                   }}
+                  onReplace={(file) => replaceImage(index, file)}
                   onRemove={() => {
                     update({ layers: photo.layers.filter((_, item) => item !== index) });
                     setActiveLayer((current) => {
@@ -1227,6 +1590,21 @@ export function EditorPage() {
               <div className="actions">
                 <button type="button" className="secondary" title="Add a colored box layer." onClick={() => addLayer("rect")}>Add Box</button>
                 <button type="button" className="secondary" title="Add a text layer." onClick={() => addLayer("text")}>Add Text</button>
+                <input
+                  ref={imageFileRef}
+                  className="sr-only"
+                  type="file"
+                  accept="image/jpeg,image/png,.jpg,.jpeg,.png"
+                  aria-label="Image File"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (file) void addImage(file);
+                  }}
+                />
+                <button type="button" className="secondary" title="Add a JPEG or PNG layer. The box starts in the image shape." disabled={addingImage} onClick={() => imageFileRef.current?.click()}>
+                  {addingImage ? "Adding Image" : "Add Image"}
+                </button>
               </div>
             </div>
           </section>}
@@ -1237,6 +1615,15 @@ export function EditorPage() {
           Delete Photo
         </button>
       </div>
+      <KeyframeApply open={applyOpen} photo={photo} frame={frame} onApply={onApplyKeyframe} onClose={() => setApplyOpen(false)} />
+      <EditorHelp
+        section={help}
+        video={photo.media_type === "video"}
+        quilt={uploadedQuilt}
+        stereo={photo.stereo_pack === "lr" || photo.stereo_pack === "tb"}
+        vr180={image ? isVr180(image.naturalWidth, image.naturalHeight, photo.stereo_pack) : isVr180(photo.image_width, photo.image_height, photo.stereo_pack)}
+        onClose={() => setHelp(null)}
+      />
       <dialog className="dialog" ref={playlistDialog} aria-labelledby="edit-playlists">
         <form onSubmit={(event) => void savePlaylists(event)}>
           <h2 id="edit-playlists">Add to Playlists</h2>
@@ -1288,6 +1675,45 @@ export function EditorPage() {
           </div>
         </form>
       </dialog>
+      <dialog className="dialog" ref={resetOneDialog} aria-labelledby="reset-keyframe">
+        <h2 id="reset-keyframe">Reset Keyframe</h2>
+        <p>Are you sure? This deletes the saved step at this time. The controls fall back to the previous step, or to the video defaults.</p>
+        <div className="row">
+          <button
+            type="button"
+            title="Delete the saved keyframe at this time."
+            onClick={() => {
+              update({ keyframes: dropKeyframe(photo.keyframes ?? [], stepTime) });
+              resetOneDialog.current?.close();
+            }}
+          >
+            Reset Keyframe
+          </button>
+          <button type="button" className="secondary" title="Keep this keyframe." onClick={() => resetOneDialog.current?.close()}>
+            Cancel
+          </button>
+        </div>
+      </dialog>
+      <dialog className="dialog" ref={resetAllDialog} aria-labelledby="reset-all-keyframes">
+        <h2 id="reset-all-keyframes">Reset All Keyframes</h2>
+        <p>Are you sure? This deletes every saved step and opens the keyframe at Start.</p>
+        <div className="row">
+          <button
+            type="button"
+            title="Delete every saved keyframe and open the keyframe at Start."
+            onClick={() => {
+              update({ keyframes: [] });
+              setKeyframeIndex(startKeyframeIndex(clipStart, keyInterval, sourceDuration));
+              resetAllDialog.current?.close();
+            }}
+          >
+            Reset All Keyframes
+          </button>
+          <button type="button" className="secondary" title="Keep the saved keyframes." onClick={() => resetAllDialog.current?.close()}>
+            Cancel
+          </button>
+        </div>
+      </dialog>
       <dialog className="dialog" ref={deleteDialog} aria-labelledby="delete-photo">
         <h2 id="delete-photo">Delete Photo</h2>
         <p>This removes the photo, the original file, and the quilt from the library.</p>
@@ -1313,11 +1739,90 @@ export function EditorPage() {
   );
 
   function updateLayer(index: number, patch: Partial<Layer>) {
-    update({ layers: photo!.layers.map((layer, item) => (item === index ? { ...readyLayer(layer), ...patch } : readyLayer(layer))) });
+    if (!photo) return;
+    const base = photo.layers[index];
+    if (!base) return;
+    if (!(photo.media_type === "video" && photo.keyframes_enabled)) {
+      update({ layers: photo.layers.map((layer, item) => (item === index ? { ...readyLayer(layer), ...patch } : readyLayer(layer))) });
+      return;
+    }
+    const allowed = new Set(fieldsFor(base.kind).map((field) => field.name));
+    const keyed: Record<string, number | string | boolean> = {};
+    const rest: Partial<Layer> = {};
+    for (const [name, value] of Object.entries(patch)) {
+      if (value === undefined) continue;
+      if (allowed.has(name) && (typeof value === "number" || typeof value === "string" || typeof value === "boolean")) keyed[name] = value;
+      else Object.assign(rest, { [name]: value });
+    }
+    const layers = Object.keys(rest).length
+      ? photo.layers.map((layer, item) => (item === index ? { ...readyLayer(layer), ...rest } : readyLayer(layer)))
+      : photo.layers;
+    const keyframes = Object.keys(keyed).length
+      ? writeLayer(photo.keyframes ?? [], stepTime, layerKey(base, index), keyed)
+      : photo.keyframes ?? [];
+    setPhoto({ ...photo, layers, keyframes });
+  }
+
+  async function addImage(file: File) {
+    if (!photo) return;
+    if (!chosenImage(file)) {
+      setError("Choose a JPEG or PNG.");
+      setStatus("Choose a JPEG or PNG.");
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      setError("An image layer must be 20 MB or smaller.");
+      setStatus("An image layer must be 20 MB or smaller.");
+      return;
+    }
+    setAddingImage(true);
+    setError("");
+    try {
+      const uploaded = await api.uploadLayerImage(id, file);
+      const box = placedImageBox(uploaded.width, uploaded.height);
+      const local = URL.createObjectURL(file);
+      const layers = [
+        ...photo.layers.map(readyLayer),
+        { ...emptyLayer("image"), ...box, asset: uploaded.asset, image_url: local, depth: photo.focus, localKey: `new-${Date.now()}` },
+      ];
+      update({ layers });
+      setActiveLayer(layers.length - 1);
+      setShow3d(false);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Choose a JPEG or PNG.";
+      setError(message);
+      setStatus(message);
+    } finally {
+      setAddingImage(false);
+    }
+  }
+
+  async function replaceImage(index: number, file: File) {
+    if (!chosenImage(file)) {
+      setError("Choose a JPEG or PNG.");
+      setStatus("Choose a JPEG or PNG.");
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      setError("An image layer must be 20 MB or smaller.");
+      setStatus("An image layer must be 20 MB or smaller.");
+      return;
+    }
+    setError("");
+    try {
+      const uploaded = await api.uploadLayerImage(id, file);
+      updateLayer(index, { asset: uploaded.asset, image_url: URL.createObjectURL(file) });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Choose a JPEG or PNG.";
+      setError(message);
+      setStatus(message);
+      throw err;
+    }
   }
 
   function addLayer(kind: Layer["kind"]) {
-    const layers = [...photo!.layers.map(readyLayer), { ...emptyLayer(kind), depth: photo!.focus }];
+    if (!photo) return;
+    const layers = [...photo.layers.map(readyLayer), { ...emptyLayer(kind), depth: photo.focus, localKey: `new-${Date.now()}` }];
     update({ layers });
     setActiveLayer(layers.length - 1);
     setShow3d(false);
@@ -1331,9 +1836,14 @@ function readyLayer(layer: Layer): Layer {
     bold: layer.bold ?? false,
     italic: layer.italic ?? false,
     align: layer.align ?? "left",
+    valign: layer.valign ?? "top",
     radius: layer.radius ?? 0,
     rotation: layer.rotation ?? 0,
+    asset: layer.asset ?? "",
+    fit: layer.fit === "cover" ? "cover" : "contain",
+    image_url: layer.image_url ?? "",
     sliced: layer.sliced ?? false,
+    thickness: layer.kind === "image" ? 0 : Math.min(1, Math.max(0, layer.thickness ?? 0)),
   };
 }
 
@@ -1355,18 +1865,22 @@ function payload(photo: Photo) {
     tint: photo.tint ?? 0,
     hue: photo.hue ?? 0,
     depth_scale: photo.depth_scale,
+    depth_ease: Math.min(1, Math.max(0, photo.depth_ease ?? 0)),
     depth_edge: photo.depth_edge === "black" || photo.depth_edge === "background" ? photo.depth_edge : "",
     depth_source: photo.depth_source === "raft" || photo.depth_source === "defom" ? photo.depth_source : "",
-    depth_interpolate: photo.depth_interpolate !== false,
+    depth_interpolate: photo.depth_interpolate === true,
     depth_stride: Math.min(240, Math.max(1, Math.round(photo.depth_stride ?? defaultFrameSkip(24)))),
     clip_start: photo.clip_start ?? 0,
     clip_end: photo.clip_end ?? 0,
     video_rotation: photo.video_rotation ?? 0,
     view_roll: photo.view_roll ?? 0,
+    keyframes_enabled: photo.keyframes_enabled === true,
+    keyframe_interval: photo.keyframe_interval > 0 ? photo.keyframe_interval : 1,
+    keyframes: keyframesForSave(photo),
     audio_gain_db: photo.audio_gain_db ?? -25,
     stereo_pack: photo.stereo_pack === "lr" || photo.stereo_pack === "tb" ? photo.stereo_pack : "",
     stereo_eye: photo.stereo_eye === "rl" ? "rl" : photo.stereo_pack === "lr" || photo.stereo_pack === "tb" ? "lr" : "",
-    layers: photo.layers,
+    layers: photo.layers.map(({ localKey: _localKey, image_url: _imageUrl, ...layer }) => layer),
     playlist_ids: photo.playlist_ids,
   };
 }
@@ -1387,6 +1901,11 @@ const adjustmentFields: {
   { key: "hue", label: "Hue", min: -180, max: 180, step: 1, format: (value) => `${Math.round(value)}°` },
 ];
 
+function chosenImage(file: File): boolean {
+  const name = file.name.toLowerCase();
+  return file.type === "image/jpeg" || file.type === "image/png" || name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".png");
+}
+
 function photoGrade(photo: Photo): Grade {
   return {
     brightness: photo.brightness ?? 0,
@@ -1396,6 +1915,51 @@ function photoGrade(photo: Photo): Grade {
     tint: photo.tint ?? 0,
     hue: photo.hue ?? 0,
   };
+}
+
+function signedPosition(value: number): string {
+  const hundredths = Math.round(Math.min(1, Math.max(-1, value || 0)) * 100) / 100;
+  const text = Math.abs(hundredths).toFixed(2);
+  if (hundredths > 0) return `+${text}`;
+  if (hundredths < 0) return `-${text}`;
+  return "0.00";
+}
+
+function KeyedField({
+  label,
+  readout,
+  keyed,
+  onClear,
+  children,
+}: {
+  label: string;
+  readout: string;
+  keyed: boolean;
+  onClear: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div className={keyed ? "keyed-field on" : "keyed-field"}>
+      <label>
+        <span className="label-row">
+          <span>{label}</span>
+          <span className="muted">{readout}</span>
+        </span>
+        {children}
+      </label>
+      {keyed && (
+        <button
+          type="button"
+          className="key-diamond"
+          title={`Clear the ${label} value on this keyframe.`}
+          aria-label={`Clear ${label} Keyframe`}
+          onClick={onClear}
+        >
+          <span aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  );
 }
 
 function loadImage(url: string) {

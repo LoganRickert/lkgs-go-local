@@ -65,17 +65,18 @@ Download Playlist saves `<playlist name>.json`. Download with Photos saves a zip
   "bold": false,
   "italic": false,
   "align": "left",
+  "valign": "top",
   "radius": 0.2,
   "rotation": 0,
   "depth": 0.5,
+  "thickness": 0.1,
   "blend": false,
-  "sliced": false,
   "enabled": true,
   "order": 0
 }
 ```
 
-`kind` is `rect` or `text`. `x`, `y`, `w`, and `h` are fractions of the framed tile. `rotation` is degrees clockwise, from 0 to 360. `depth` is 0 (far) to 1 (near). `sliced` drops layer pixels where the photo is closer. How those fields are drawn is in [quilts.md](quilts.md). `blend` is stored and is not used when drawing.
+`kind` is `rect` or `text`. `x`, `y`, `w`, and `h` are fractions of the framed tile. `rotation` is degrees clockwise, from 0 to 360. `depth` is 0 (far) to 1 (near). `thickness` is 0 to 1 and extrudes a text or box toward the far plane. An omitted thickness is 0. The photo covers the layer where it is closer, and depth 1 keeps the layer in front. How those fields are drawn is in [quilts.md](quilts.md). An older file may include `sliced`. That value is ignored. `blend` is stored and is not used when drawing.
 
 A download without photos is this document only. Importing it links items to photos already in the library when `source_sha256` and `settings_hash` both match. Items with no match are listed as missing and are not created.
 

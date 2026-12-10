@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { Layer } from "../api";
 import { TILE_HEIGHT, TILE_WIDTH, focusRgb } from "../frame";
-import { paintFrame } from "../project";
+import { paintFrame, positionSlides } from "../project";
 import { gradeRect, type Grade } from "../grade";
-import { drawLayerBox, drawLayerText, layerFont, layersInDepthOrder, loadLayerFonts } from "../layerDraw";
+import { drawLayerBox, drawLayerImage, drawLayerText, layerFont, layersInDepthOrder, loadLayerFonts, loadLayerImage, peekLayerImage } from "../layerDraw";
 
 type Props = {
   image: HTMLImageElement | null;
@@ -33,6 +33,22 @@ export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showF
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const drag = useRef<Drag | null>(null);
   const [fontTick, setFontTick] = useState(0);
+  const [imageTick, setImageTick] = useState(0);
+  const imageKey = layers
+    .filter((layer) => layer.kind === "image" && layer.enabled && layer.image_url)
+    .map((layer) => layer.image_url)
+    .join("|");
+  useEffect(() => {
+    const pending = imageKey.split("|").filter((src) => src && !peekLayerImage(src));
+    if (!pending.length) return;
+    let cancel = false;
+    void Promise.all(pending.map((src) => loadLayerImage(src))).then((rows) => {
+      if (!cancel && rows.some(Boolean)) setImageTick((value) => value + 1);
+    });
+    return () => {
+      cancel = true;
+    };
+  }, [imageKey]);
   const paintedFonts = useRef(0);
 
   useEffect(() => {
@@ -50,7 +66,7 @@ export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showF
     if (!image) return;
     const placed = paintFrame(ctx, image, fitMode, panX, panY, zoom, width, height, stereoPack, stereoEye, viewRoll);
     gradeRect(ctx, placed.x, placed.y, placed.w, placed.h, grade);
-    const depthPixels = depth && (showFocus || layers.some((layer) => layer.enabled && layer.sliced))
+    const depthPixels = depth && (showFocus || layers.some((layer) => layer.enabled))
       ? framedDepth(depth, fitMode, panX, panY, zoom, width, height, stereoPack, stereoEye, viewRoll)
       : null;
     if (depth && depthPixels && showFocus) {
@@ -97,12 +113,17 @@ export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showF
       const y = layer.y * height;
       const w = layer.w * width;
       const h = layer.h * height;
-      if (layer.sliced && depthPixels) {
-        drawSlicedLayer(ctx, layer, x, y, w, h, height, depthPixels);
+      if (depthPixels) {
+        drawCoveredLayer(ctx, layer, x, y, w, h, height, depthPixels);
         continue;
       }
       spin(ctx, x, y, w, h, layer.rotation || 0, () => {
         ctx.globalAlpha = layer.opacity;
+        if (layer.kind === "image") {
+          const picture = layer.image_url ? peekLayerImage(layer.image_url) : null;
+          if (picture) drawLayerImage(ctx, layer, picture, x, y, w, h);
+          return;
+        }
         ctx.fillStyle = layer.color;
         if (layer.kind === "text") {
           drawLayerText(ctx, layer, x, y, w, h, height);
@@ -147,7 +168,7 @@ export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showF
     return () => {
       cancel = true;
     };
-  }, [image, depth, fitMode, panX, panY, zoom, focus, showFocus, stereoPack, stereoEye, viewRoll, grade.brightness, grade.contrast, grade.saturation, grade.warmth, grade.tint, grade.hue, layers, activeLayer, fontTick]);
+  }, [image, depth, fitMode, panX, panY, zoom, focus, showFocus, stereoPack, stereoEye, viewRoll, grade.brightness, grade.contrast, grade.saturation, grade.warmth, grade.tint, grade.hue, layers, activeLayer, fontTick, imageTick]);
 
   return (
     <canvas
@@ -172,7 +193,12 @@ export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showF
         if (current.mode === "pan") {
           const dx = (event.clientX - current.x) / 180;
           const dy = (event.clientY - current.y) / 180;
-          onPan(Math.min(Math.max(current.panX - dx, -1), 1), Math.min(Math.max(current.panY - dy, -1), 1));
+          const slide = image
+            ? positionSlides(image, fitMode, zoom, TILE_WIDTH, TILE_HEIGHT, stereoPack, stereoEye)
+            : { x: false, y: false };
+          const nextX = current.panX + dx * (slide.x ? 1 : -1);
+          const nextY = current.panY + dy * (slide.y ? 1 : -1);
+          onPan(Math.min(Math.max(nextX, -1), 1), Math.min(Math.max(nextY, -1), 1));
           return;
         }
         const point = pointerFraction(event.currentTarget, event.clientX, event.clientY);
@@ -219,7 +245,7 @@ function framedDepth(
   return sampleCtx.getImageData(0, 0, width, height).data;
 }
 
-function drawSlicedLayer(
+function drawCoveredLayer(
   ctx: CanvasRenderingContext2D,
   layer: Layer,
   x: number,
@@ -236,6 +262,11 @@ function drawSlicedLayer(
   if (!layerCtx) return;
   spin(layerCtx, x, y, w, h, layer.rotation || 0, () => {
     layerCtx.globalAlpha = layer.opacity;
+    if (layer.kind === "image") {
+      const picture = layer.image_url ? peekLayerImage(layer.image_url) : null;
+      if (picture) drawLayerImage(layerCtx, layer, picture, x, y, w, h);
+      return;
+    }
     layerCtx.fillStyle = layer.color;
     if (layer.kind === "text") {
       drawLayerText(layerCtx, layer, x, y, w, h, frameHeight);

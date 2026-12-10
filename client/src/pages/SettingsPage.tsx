@@ -176,6 +176,36 @@ export function SettingsPage() {
           />
         </label>
         <label>
+          Default Photo Depth Ease
+          <input
+            type="number"
+            min={0}
+            max={1}
+            step={0.01}
+            value={settings.default_depth_ease ?? 0}
+            onChange={(event) => setSettings({ ...settings, default_depth_ease: Number(event.target.value) })}
+          />
+        </label>
+        <label>
+          Default Video Depth Ease
+          <input
+            type="number"
+            min={0}
+            max={1}
+            step={0.01}
+            value={settings.default_video_depth_ease ?? 0}
+            onChange={(event) => setSettings({ ...settings, default_video_depth_ease: Number(event.target.value) })}
+          />
+        </label>
+        <label className="checks">
+          <input
+            type="checkbox"
+            checked={settings.default_unique_on_device}
+            onChange={(event) => setSettings({ ...settings, default_unique_on_device: event.target.checked })}
+          />
+          Default Unique Name on Device
+        </label>
+        <label>
           Discovery Interval
           <input type="number" min={30} value={settings.discovery_interval_seconds} onChange={(event) => setSettings({ ...settings, discovery_interval_seconds: Number(event.target.value) })} />
         </label>

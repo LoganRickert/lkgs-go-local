@@ -70,6 +70,8 @@ export function HomePage() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [cancelling, setCancelling] = useState<number | null>(null);
+  const [paused, setPaused] = useState(false);
+  const [pausing, setPausing] = useState(false);
   const [ip, setIp] = useState("");
   const [scanning, setScanning] = useState(false);
   const setStatus = useStatus();
@@ -85,16 +87,31 @@ export function HomePage() {
   }
 
   async function load() {
-    const [nextDevices, nextPlaylists, nextPhotos, nextJobs] = await Promise.all([
+    const [nextDevices, nextPlaylists, nextPhotos, nextJobs, pause] = await Promise.all([
       api.devices(),
       api.playlists(),
       api.photos(new URLSearchParams({ sort: "newest", limit: "20" })),
       api.jobs(true),
+      api.rendersPaused(),
     ]);
     setDevices(nextDevices);
     setPlaylists(nextPlaylists);
     setPhotos(nextPhotos.slice(0, 20));
     setJobs(nextJobs);
+    setPaused(pause.paused);
+  }
+
+  async function togglePause() {
+    setPausing(true);
+    try {
+      const next = await api.setRendersPaused(!paused);
+      setPaused(next.paused);
+      setStatus(next.paused ? "Renders paused" : "Renders resumed");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Pause failed");
+    } finally {
+      setPausing(false);
+    }
   }
 
   async function cancel(job: Job) {
@@ -118,6 +135,7 @@ export function HomePage() {
     }, 15000);
     const jobsTimer = window.setInterval(() => {
       api.jobs(true).then(setJobs).catch(() => undefined);
+      api.rendersPaused().then((pause) => setPaused(pause.paused)).catch(() => undefined);
     }, 3000);
     return () => {
       window.clearInterval(timer);
@@ -175,6 +193,20 @@ export function HomePage() {
         </section>
         <section className="card" aria-labelledby="queue-heading">
           <h2 id="queue-heading">Queue</h2>
+          <div className="queue-pause">
+            <button
+              type="button"
+              className="secondary"
+              title={paused ? "Let depth, quilts, and videos run again." : "Hold depth, quilts, and videos. Sends still run. This stays on after a restart."}
+              aria-pressed={paused}
+              onClick={() => void togglePause()}
+              disabled={pausing}
+              aria-busy={pausing}
+            >
+              {paused ? "Resume Renders" : "Pause Renders"}
+            </button>
+            {paused && <p className="muted">Depth, quilts, and videos stay queued. Sends still run.</p>}
+          </div>
           {jobs.length === 0 ? (
             <p className="muted">No Jobs</p>
           ) : (
@@ -182,24 +214,30 @@ export function HomePage() {
               {jobs.map((job) => {
                 const heading = jobHeading(job);
                 const detail = jobDetail(job);
-                const state = job.status === "running" ? "Running" : "Queued";
+                const running = job.status === "running";
+                const state = running ? "Running" : "Queued";
+                const title = job.photo_id ? (
+                  <Link className="device-name" to={`/editor/${job.photo_id}`} title={heading}>{heading}</Link>
+                ) : (
+                  <span className="device-name" title={heading}>{heading}</span>
+                );
                 return (
-                  <li key={job.id}>
-                    <span className="device-copy">
-                      <span className="device-name" title={heading}>{heading}</span>
-                      {detail && <span className="muted">{detail}</span>}
-                    </span>
-                    <span className={statusClass(job.status)}>{state}</span>
-                    <button
-                      type="button"
-                      className="secondary"
-                      title="Stop this job."
-                      onClick={() => cancel(job)}
-                      disabled={cancelling === job.id}
-                      aria-busy={cancelling === job.id}
-                    >
-                      Cancel
-                    </button>
+                  <li key={job.id} className={running ? "running" : undefined}>
+                    <div className="queue-main">
+                      <span className="device-copy">{title}</span>
+                      <span className={running ? "pill ok" : "pill wait"}>{state}</span>
+                      <button
+                        type="button"
+                        className="secondary"
+                        title="Stop this job."
+                        onClick={() => cancel(job)}
+                        disabled={cancelling === job.id}
+                        aria-busy={cancelling === job.id}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                    {detail && <p className="muted queue-note">{detail}</p>}
                   </li>
                 );
               })}

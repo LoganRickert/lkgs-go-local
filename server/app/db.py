@@ -4,6 +4,7 @@ from collections.abc import Iterator
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 from app.config import Settings
 
@@ -16,7 +17,8 @@ def make_engine(settings: Settings):
     settings.ensure_dirs()
     engine = create_engine(
         f"sqlite:///{settings.database_path}",
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, "timeout": 30},
+        poolclass=NullPool,
     )
 
     @event.listens_for(engine, "connect")
@@ -49,10 +51,14 @@ def _ensure_columns(engine) -> None:
             connection.exec_driver_sql(
                 "ALTER TABLE devices ADD COLUMN orientation VARCHAR(16) NOT NULL DEFAULT 'normal'"
             )
+        if rows and "calibration_json" not in names:
+            connection.exec_driver_sql("ALTER TABLE devices ADD COLUMN calibration_json TEXT")
         job_rows = connection.exec_driver_sql("PRAGMA table_info(jobs)").fetchall()
         job_names = {row[1] for row in job_rows}
         if job_rows and "skip_deck" not in job_names:
             connection.exec_driver_sql("ALTER TABLE jobs ADD COLUMN skip_deck BOOLEAN NOT NULL DEFAULT 0")
+        if job_rows and "deck_only" not in job_names:
+            connection.exec_driver_sql("ALTER TABLE jobs ADD COLUMN deck_only BOOLEAN NOT NULL DEFAULT 0")
         if job_rows and "shuffle" not in job_names:
             connection.exec_driver_sql("ALTER TABLE jobs ADD COLUMN shuffle BOOLEAN NOT NULL DEFAULT 0")
         if job_rows and "as_photo" not in job_names:
@@ -65,6 +71,8 @@ def _ensure_columns(engine) -> None:
             connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN italic BOOLEAN NOT NULL DEFAULT 0")
         if layer_rows and "align" not in layer_names:
             connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN align VARCHAR(16) NOT NULL DEFAULT 'left'")
+        if layer_rows and "valign" not in layer_names:
+            connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN valign VARCHAR(16) NOT NULL DEFAULT 'top'")
         if layer_rows and "radius" not in layer_names:
             connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN radius FLOAT NOT NULL DEFAULT 0")
         if layer_rows and "font" not in layer_names:
@@ -73,6 +81,12 @@ def _ensure_columns(engine) -> None:
             connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN sliced BOOLEAN NOT NULL DEFAULT 0")
         if layer_rows and "rotation" not in layer_names:
             connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN rotation FLOAT NOT NULL DEFAULT 0")
+        if layer_rows and "asset" not in layer_names:
+            connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN asset VARCHAR(64) NOT NULL DEFAULT ''")
+        if layer_rows and "fit" not in layer_names:
+            connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN fit VARCHAR(8) NOT NULL DEFAULT ''")
+        if layer_rows and "thickness" not in layer_names:
+            connection.exec_driver_sql("ALTER TABLE layers ADD COLUMN thickness FLOAT NOT NULL DEFAULT 0")
         photo_rows = connection.exec_driver_sql("PRAGMA table_info(photos)").fetchall()
         photo_names = {row[1] for row in photo_rows}
         for column in ("brightness", "contrast", "saturation", "warmth", "tint", "hue"):
@@ -94,6 +108,12 @@ def _ensure_columns(engine) -> None:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN video_status VARCHAR(16) NOT NULL DEFAULT ''")
         if photo_rows and "audio_gain_db" not in photo_names:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN audio_gain_db FLOAT NOT NULL DEFAULT -25")
+        if photo_rows and "depth_ease" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN depth_ease FLOAT NOT NULL DEFAULT 0")
+        if photo_rows and "keyframes_enabled" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN keyframes_enabled BOOLEAN NOT NULL DEFAULT 0")
+        if photo_rows and "keyframe_interval" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN keyframe_interval FLOAT NOT NULL DEFAULT 1")
         if photo_rows and "depth_edge" not in photo_names:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN depth_edge VARCHAR(16) NOT NULL DEFAULT ''")
         if photo_rows and "stereo_pack" not in photo_names:

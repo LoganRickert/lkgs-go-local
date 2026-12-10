@@ -15,6 +15,20 @@ from app.services.video import ffmpeg_ready, video_codec_args
 from app.config import get_settings
 
 
+def test_a_phone_spatial_track_is_not_the_soundtrack(monkeypatch):
+    from app.services.video import audio_stream
+
+    class Result:
+        returncode = 0
+        stdout = "1,unknown\n2,aac\n"
+
+    monkeypatch.setattr("app.services.video.subprocess.run", lambda *args, **kwargs: Result())
+    assert audio_stream(get_settings(), Path("clip.mov")) == 2
+
+    Result.stdout = "1,unknown\n"
+    assert audio_stream(get_settings(), Path("clip.mov")) is None
+
+
 def test_default_frame_skip_is_a_quarter_of_the_frame_rate():
     from app.services.video import default_depth_stride
 
@@ -126,7 +140,25 @@ def test_video_settings_default_to_2k_and_accept_4k():
     assert body["video_crf"] == 23
     assert body["video_fps"] == 24
     assert body["default_video_depth"] == 40
+    assert body["default_depth_ease"] == 0
+    assert body["default_video_depth_ease"] == 0
+    assert body["default_unique_on_device"] is False
     assert body["video_storage_bytes"] == 10 * 1024 * 1024 * 1024
+    import io
+
+    from PIL import Image
+
+    raw = io.BytesIO()
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(raw, format="PNG")
+    plain = client.post("/api/photos", files=[("files", ("dot.png", raw.getvalue(), "image/png"))])
+    assert plain.status_code == 200, plain.text
+    assert plain.json()[0]["unique_on_device"] is False
+    turned = client.put("/api/settings", json={"default_unique_on_device": True})
+    assert turned.status_code == 200, turned.text
+    assert turned.json()["default_unique_on_device"] is True
+    marked = client.post("/api/photos", files=[("files", ("dot.png", raw.getvalue(), "image/png"))])
+    assert marked.status_code == 200, marked.text
+    assert marked.json()[0]["unique_on_device"] is True
     saved = client.put("/api/settings", json={"video_preset": "4k", "video_crf": 18, "video_fps": 12})
     assert saved.status_code == 200, saved.text
     assert saved.json()["video_preset"] == "4k"
@@ -315,3 +347,97 @@ def test_a_short_video_becomes_a_quilt_mp4(monkeypatch):
     assert "audio" in again.stdout
     missing = client.post("/api/photos/999999/audio", json={"audio_gain_db": 0})
     assert missing.status_code == 404
+
+
+def _visual(center: float = 0.2) -> dict:
+    return {
+        "serial": "LKG-E10001",
+        "pitch": {"value": 80.7},
+        "slope": {"value": -6.6},
+        "center": {"value": center},
+        "DPI": {"value": 491},
+        "screenW": {"value": 1440},
+        "screenH": {"value": 2560},
+        "invView": {"value": 1},
+        "flipImageX": {"value": 0},
+        "flipImageY": {"value": 0},
+        "flipSubp": {"value": 0},
+    }
+
+
+def test_a_device_calibration_changes_the_weave(monkeypatch):
+    import json
+
+    from app.services.lenticular import PLAY_H, SCREEN_W, parse_calibration, weave_panel
+
+    monkeypatch.setenv("LKGS_GPU", "0")
+    sheet = np.zeros((12, 22, 3), np.uint8)
+    sheet[:, :11] = (255, 0, 0)
+    sheet[:, 11:] = (0, 0, 255)
+    plain = weave_panel(sheet, 11, 6)
+    custom = parse_calibration(_visual(0.05))
+    assert custom is not None
+    baked = weave_panel(sheet, 11, 6, custom)
+    assert baked.shape == (PLAY_H, SCREEN_W, 3)
+    assert not np.array_equal(plain, baked)
+    assert parse_calibration({"screenW": {"value": 100}, "screenH": {"value": 2560}}) is None
+    assert parse_calibration("{") is None
+    assert json.loads(json.dumps(_visual()))["serial"] == "LKG-E10001"
+
+
+def test_calibration_upload_and_a_job_without_a_device():
+    import json
+
+    from app.models import Device, Job, Photo
+    from app.services.jobs import video_calibration
+
+    app = create_app()
+    client = TestClient(app)
+    created = client.post("/api/devices", json={"ip": "10.0.0.4"})
+    assert created.status_code == 200, created.text
+    device_id = created.json()["id"]
+    assert created.json()["calibration_serial"] is None
+    session = app.state.session_factory()
+    assert video_calibration(session, None) is None
+    assert video_calibration(session, device_id) is None
+    refused = client.post(
+        f"/api/devices/{device_id}/calibration",
+        files={"file": ("visual.json", b"{}", "application/json")},
+    )
+    assert refused.status_code == 400, refused.text
+    stored = client.post(
+        f"/api/devices/{device_id}/calibration",
+        files={"file": ("visual.json", json.dumps(_visual()).encode(), "application/json")},
+    )
+    assert stored.status_code == 200, stored.text
+    assert stored.json()["calibration_serial"] == "LKG-E10001"
+    session.expire_all()
+    loaded = video_calibration(session, device_id)
+    assert loaded is not None
+    assert loaded.center == 0.2
+    missing = video_calibration(session, None)
+    assert missing is None
+    device = session.get(Device, device_id)
+    assert device is not None
+    device.calibration_json = "{"
+    session.commit()
+    assert video_calibration(session, device_id) is None
+    cleared = client.delete(f"/api/devices/{device_id}/calibration")
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["calibration_serial"] is None
+    clip = Photo(title="Clip", media_type="video", depth_status="done")
+    session.add(clip)
+    session.commit()
+    bare = client.post(f"/api/photos/{clip.id}/render")
+    assert bare.status_code == 200, bare.text
+    session.expire_all()
+    bare_job = session.get(Job, bare.json()["job_id"])
+    assert bare_job is not None
+    assert bare_job.device_id is None
+    aimed = client.post(f"/api/photos/{clip.id}/render", json={"device_id": device_id})
+    assert aimed.status_code == 200, aimed.text
+    session.expire_all()
+    aimed_job = session.get(Job, aimed.json()["job_id"])
+    assert aimed_job is not None
+    assert aimed_job.device_id == device_id
+    session.close()

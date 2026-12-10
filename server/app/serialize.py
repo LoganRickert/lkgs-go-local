@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models import Activity, Device, Job, Layer, Photo, Playlist, PlaylistItem
+from app.services.lenticular import calibration_serial
 from app.services.library_store import parse_tags
 from app.services.publish import transfer_progress
 
@@ -44,6 +45,7 @@ def device_out(session: Session, device: Device) -> dict:
         "solo_photo_title": solo_title,
         "last_diagnostics_at": stamp(device.last_diagnostics_at),
         "diagnostics": diagnostics,
+        "calibration_serial": calibration_serial(device.calibration_json),
     }
 
 
@@ -63,9 +65,18 @@ def layer_out(layer: Layer) -> dict:
         "bold": layer.bold,
         "italic": layer.italic,
         "align": layer.align,
+        "valign": getattr(layer, "valign", None) or "top",
         "radius": layer.radius,
         "rotation": layer.rotation,
+        "asset": getattr(layer, "asset", None) or "",
+        "fit": getattr(layer, "fit", None) or "",
+        "image_url": (
+            f"/api/photos/{layer.photo_id}/layer-images/{layer.asset}"
+            if layer.kind == "image" and getattr(layer, "asset", None) and layer.photo_id
+            else ""
+        ),
         "depth": layer.depth,
+        "thickness": float(getattr(layer, "thickness", 0) or 0),
         "blend": layer.blend,
         "sliced": layer.sliced,
         "enabled": layer.enabled,
@@ -114,11 +125,12 @@ def photo_out(session: Session, photo: Photo, duplicate_of: int | None = None) -
         "tint": photo.tint,
         "hue": photo.hue,
         "depth_scale": photo.depth_scale,
+        "depth_ease": float(getattr(photo, "depth_ease", 0) or 0),
         "depth_edge": photo.depth_edge or "",
         "stereo_pack": photo.stereo_pack or "",
         "stereo_eye": photo.stereo_eye or "",
         "depth_source": photo.depth_source or "",
-        "depth_interpolate": bool(photo.depth_interpolate) if photo.depth_interpolate is not None else True,
+        "depth_interpolate": bool(photo.depth_interpolate) if photo.depth_interpolate is not None else False,
         "depth_stride": int(photo.depth_stride or 12),
         "suggested_depth_scale": photo.suggested_depth_scale,
         "output_format": photo.output_format,
@@ -130,6 +142,9 @@ def photo_out(session: Session, photo: Photo, duplicate_of: int | None = None) -
         "source_duration": photo.source_duration,
         "video_rotation": photo.video_rotation,
         "view_roll": photo.view_roll,
+        "keyframes_enabled": bool(getattr(photo, "keyframes_enabled", False)),
+        "keyframe_interval": float(getattr(photo, "keyframe_interval", 1) or 1),
+        "keyframes": [_keyframe_out(row) for row in getattr(photo, "keyframes", []) or []],
         "audio_gain_db": photo.audio_gain_db,
         "video_frame": photo.video_frame,
         "video_status": photo.video_status,
@@ -148,6 +163,22 @@ def photo_out(session: Session, photo: Photo, duplicate_of: int | None = None) -
         "depth_url": _media_url(photo.id, "depth", photo.depth_path),
         "thumb_url": _media_url(photo.id, "thumb", photo.thumb_path),
     }
+
+
+def _keyframe_out(row) -> dict:
+    try:
+        framing = json.loads(row.framing_json or "{}")
+    except json.JSONDecodeError:
+        framing = {}
+    try:
+        layers = json.loads(row.layers_json or "{}")
+    except json.JSONDecodeError:
+        layers = {}
+    if not isinstance(framing, dict):
+        framing = {}
+    if not isinstance(layers, dict):
+        layers = {}
+    return {"time": float(row.time), "framing": framing, "layers": layers}
 
 
 def playlist_out(session: Session, playlist: Playlist, with_items: bool = False) -> dict:

@@ -394,8 +394,13 @@ def close_process(process: subprocess.Popen | None, kill: bool = False) -> None:
         process.wait(timeout=5)
 
 
+# Names ffprobe gives a stream this ffmpeg can turn into AAC. "unknown" is the
+# Apple spatial track (apac). It has no decoder here, and mapping it fails the render.
+_AUDIO_CODECS = {"aac", "mp3", "ac3", "eac3", "opus", "vorbis", "flac", "alac", "pcm_s16le", "pcm_s16be", "pcm_s24le"}
+
+
 def audio_stream(settings: Settings, path: Path) -> int | None:
-    """First audio stream ffmpeg can name. Phone files often lead with a stream it cannot decode."""
+    """First audio stream ffmpeg can decode. Phone files often lead with one it cannot."""
 
     completed = subprocess.run(
         [
@@ -418,7 +423,7 @@ def audio_stream(settings: Settings, path: Path) -> int | None:
         return None
     for line in completed.stdout.splitlines():
         index, _, name = line.partition(",")
-        if index.strip().isdigit() and name.strip():
+        if index.strip().isdigit() and name.strip().lower() in _AUDIO_CODECS:
             return int(index)
     return None
 

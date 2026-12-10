@@ -12,6 +12,18 @@ export type FramePlacement = {
   destH: number;
 };
 
+/** How many times Fit to Width must enlarge before the photo fills the tile. Below 1, the width fit already fills it. */
+export function widthZoomFactor(
+  imageWidth: number,
+  imageHeight: number,
+  frameWidth = TILE_WIDTH,
+  frameHeight = TILE_HEIGHT,
+): number {
+  const frameAspect = Math.max(frameWidth, 1) / Math.max(frameHeight, 1);
+  const imageAspect = Math.max(imageWidth, 1) / Math.max(imageHeight, 1);
+  return imageAspect / frameAspect;
+}
+
 export function framePlacement(
   imageWidth: number,
   imageHeight: number,
@@ -22,49 +34,34 @@ export function framePlacement(
   frameWidth = TILE_WIDTH,
   frameHeight = TILE_HEIGHT,
 ): FramePlacement {
-  const safeZoom = Math.max(zoom, 0.05);
   const px = Math.min(Math.max(panX, -1), 1);
   const py = Math.min(Math.max(panY, -1), 1);
   const imageW = Math.max(imageWidth, 1);
   const imageH = Math.max(imageHeight, 1);
   const frameAspect = Math.max(frameWidth, 1) / Math.max(frameHeight, 1);
-  const imageAspect = imageW / imageH;
-  let destW: number;
-  let destH: number;
-  let fitW: number;
-  let fitH: number;
-  if (fitMode === "width") {
-    destW = 1;
-    destH = Math.min(1, frameAspect / imageAspect);
-    fitW = imageW;
-    fitH = imageH;
-    if (destH >= 1) {
-      fitH = Math.min(imageH, imageW / frameAspect);
-      fitW = fitH * frameAspect;
-    }
-  } else {
-    destH = 1;
-    destW = Math.min(1, imageAspect / frameAspect);
-    fitW = imageW;
-    fitH = imageH;
-    if (destW >= 1) {
-      fitW = Math.min(imageW, imageH * frameAspect);
-      fitH = fitW / frameAspect;
-    }
-  }
-  const scale = Math.min(1, 1 / safeZoom);
-  const srcW = Math.max(fitW * scale, 1);
-  const srcH = Math.max(fitH * scale, 1);
+  let scale = Math.max(zoom, 0.05);
+  if (fitMode === "cover") scale *= widthZoomFactor(imageW, imageH, frameWidth, frameHeight);
+  scale = Math.max(scale, 0.05);
+  const windowW = imageW / scale;
+  const windowH = windowW / frameAspect;
+  const srcW = Math.max(Math.min(imageW, windowW), 1);
+  const srcH = Math.max(Math.min(imageH, windowH), 1);
+  const destW = srcW >= windowW - 1e-6 ? 1 : srcW / windowW;
+  const destH = srcH >= windowH - 1e-6 ? 1 : srcH / windowH;
   return {
-    srcX: Math.max(imageW - srcW, 0) * (px + 1) / 2,
-    srcY: Math.max(imageH - srcH, 0) * (py + 1) / 2,
+    srcX: along(px, imageW - srcW),
+    srcY: along(py, imageH - srcH),
     srcW,
     srcH,
-    destX: (1 - destW) / 2,
-    destY: (1 - destH) / 2,
+    destX: along(px, 1 - destW),
+    destY: along(py, 1 - destH),
     destW,
     destH,
   };
+}
+
+function along(pan: number, slack: number): number {
+  return Math.max(slack, 0) * (pan + 1) / 2;
 }
 
 export type SourceBox = { x: number; y: number; w: number; h: number };

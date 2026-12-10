@@ -3,6 +3,7 @@
 import threading
 import time
 import traceback
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -14,14 +15,15 @@ from app.models import Job, Photo
 from app.services.framing import subject_focus
 from app.services.hashing import settings_hash
 from app.services.library_store import photo_dir, refresh_hash
-from app.services.quilt import load_rgb, render_photo, write_thumbnail
+from app.services.quilt import disparity_reach, load_rgb, render_photo, write_thumbnail
 
 _workers: list[threading.Thread] = []
 _stop = threading.Event()
+_depth_lock = threading.Lock()
 
 RENDER_KINDS = ("depth", "quilt", "video")
-DEVICE_KINDS = ("display", "sync", "publish")
-SEND_KINDS = ("display", "sync", "publish", "video", "depth", "quilt")
+DEVICE_KINDS = ("display", "sync", "publish", "pin")
+SEND_KINDS = ("display", "sync", "publish", "pin", "video", "depth", "quilt")
 
 
 class JobCancelled(Exception):
@@ -101,6 +103,8 @@ def run_available(
     waiting = select(Job).where(Job.status == "queued")
     if kinds is not None:
         waiting = waiting.where(Job.kind.in_(kinds))
+    if _renders_paused(session):
+        waiting = waiting.where(Job.kind.notin_(RENDER_KINDS))
     job = session.scalar(waiting.order_by(Job.created_at, Job.id).limit(1))
     if job is None:
         return False
@@ -129,6 +133,10 @@ def run_available(
             from app.services.publish import publish_single
 
             publish_single(session, settings, job)
+        elif job.kind == "pin":
+            from app.services.publish import publish_pin
+
+            publish_pin(session, settings, job)
         elif job.kind == "video":
             _run_video(session, settings, job, estimator)
         else:
@@ -224,6 +232,14 @@ def _mark_failed(session: Session, job: Job, exc: Exception) -> None:
     session.commit()
 
 
+def _renders_paused(session: Session) -> bool:
+    """Depth, quilt, and video jobs wait. Sends keep their own worker."""
+
+    from app.services.settings_store import get_value
+
+    return bool(get_value(session, "renders_paused"))
+
+
 def _loop(factory: sessionmaker[Session], settings: Settings, kinds: tuple[str, ...]) -> None:
     while not _stop.is_set():
         session = factory()
@@ -267,12 +283,14 @@ def _run_depth(session: Session, settings: Settings, job: Job, estimator) -> Non
     photo.image_width = int(rgb.shape[1])
     photo.image_height = int(rgb.shape[0])
     scale = float(get_value(session, "default_depth"))
+    ease = float(get_value(session, "default_depth_ease"))
     if keep_framing:
         photo.depth_scale = keep_scale
         photo.focus = keep_focus
     else:
         photo.focus = subject_focus(depth)
         photo.depth_scale = scale
+        photo.depth_ease = ease
     photo.suggested_depth_scale = scale
     write_thumbnail(rgb, photo, thumb)
     photo.thumb_path = str(thumb)
@@ -340,7 +358,14 @@ def _estimate_view(session: Session, settings: Settings, photo: Photo, rgb, esti
     """The eye we show, and its depth. A normal photo uses the whole frame.
 
     measure is false when a video is reusing a nearby height map. The picture is still prepared.
+    The lock keeps a keyframe preview from running the model beside a render.
     """
+
+    with _depth_lock if measure else nullcontext():
+        return _estimate_locked(session, settings, photo, rgb, estimator, measure)
+
+
+def _estimate_locked(session: Session, settings: Settings, photo: Photo, rgb, estimator, measure: bool = True):
 
     from app.services.depth import fit_rgb
     from app.services.stereo import crop_eye, raft_depth, split_eyes, vr180_eye
@@ -405,7 +430,7 @@ def _raft_view(session: Session, photo: Photo) -> dict:
     preset_key = "video_preset" if photo.media_type == "video" else "output_preset"
     layout = preset_layout(str(get_value(session, preset_key)))
     focus = float(photo.focus)
-    reach = max(focus, 1.0 - focus) * abs(float(photo.depth_scale))
+    reach = disparity_reach(focus, float(photo.depth_scale), float(getattr(photo, "depth_ease", 0) or 0))
     return {
         "fit_mode": photo.fit_mode or "cover",
         "pan_x": float(photo.pan_x),
@@ -459,10 +484,12 @@ def _run_video_still(session: Session, settings: Settings, job: Job, photo: Phot
     photo.image_width = int(rgb.shape[1])
     photo.image_height = int(rgb.shape[0])
     scale = float(get_value(session, "default_video_depth"))
+    ease = float(get_value(session, "default_video_depth_ease"))
     # The first frame picks a focus and depth. Later saves keep what the user set.
     if not already_framed:
         photo.focus = subject_focus(depth)
         photo.depth_scale = scale
+        photo.depth_ease = ease
     photo.suggested_depth_scale = scale
     write_thumbnail(rgb, photo, thumb)
     photo.thumb_path = str(thumb)
@@ -471,6 +498,20 @@ def _run_video_still(session: Session, settings: Settings, job: Job, photo: Phot
     refresh_hash(photo)
     job.message = "First frame ready"
     session.commit()
+
+
+def video_calibration(session: Session, device_id: int | None):
+    """The selected device's visual.json. Missing and invalid files use the built-in weave."""
+
+    from app.models import Device
+    from app.services.lenticular import parse_calibration
+
+    if not device_id:
+        return None
+    device = session.get(Device, device_id)
+    if device is None:
+        return None
+    return parse_calibration(device.calibration_json)
 
 
 def _run_video(session: Session, settings: Settings, job: Job, estimator) -> None:
@@ -533,6 +574,7 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
     preset = str(get_value(session, "video_preset"))
     layout = preset_layout(preset)
     crf = int(get_value(session, "video_crf"))
+    calibration = video_calibration(session, job.device_id)
     total = frame_total(start, end, fps)
     index = max(int(photo.video_frame or 0), 0)
     if index >= total:
@@ -575,12 +617,22 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
     started = time.monotonic()
     paused = False
     stride = 1
-    if bool(getattr(photo, "depth_interpolate", True)):
+    if bool(getattr(photo, "depth_interpolate", False)):
         stored = getattr(photo, "depth_stride", None)
         stride = min(max(int(stored if stored else default_depth_stride(fps)), 1), 240)
     depth_cache: dict[int, object] = {}
     source = Path(photo.source_path)
     rotation = int(photo.video_rotation or 0)
+    from app.services.keyframes import frame_stand_in, parsed_keyframes
+
+    tracks = parsed_keyframes(photo) if photo.keyframes_enabled else []
+
+    def frame_view(frame_index: int):
+        if not tracks:
+            return photo, list(photo.layers)
+        moment = start + frame_index / max(fps, 1)
+        return frame_stand_in(photo, list(photo.layers), tracks, moment)
+
     measure_calls = 0
     measure_seconds = 0.0
     blend_frames = 0
@@ -596,7 +648,8 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
             if full is None:
                 return None
         began = time.monotonic()
-        _shown, measured = _estimate_view(session, settings, photo, full, estimator)
+        view, _layers = frame_view(frame_index)
+        _shown, measured = _estimate_view(session, settings, view, full, estimator)
         measure_calls += 1
         measure_seconds += time.monotonic() - began
         depth_cache[frame_index] = measured
@@ -630,14 +683,15 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
             full = as_rgb(raw, width, height)
             frame_started = time.monotonic()
             blended = False
+            view, view_layers = frame_view(index)
             if stride <= 1:
-                rgb, depth = _estimate_view(session, settings, photo, full, estimator)
+                rgb, depth = _estimate_view(session, settings, view, full, estimator)
             else:
                 key, nxt = depth_span(index, total, stride)
                 blended = index != key and index != nxt
                 for stale in [item for item in depth_cache if item != key and item != nxt]:
                     del depth_cache[stale]
-                rgb, _skipped = _estimate_view(session, settings, photo, full, estimator, measure=False)
+                rgb, _skipped = _estimate_view(session, settings, view, full, estimator, measure=False)
                 near = cached_depth(key, full if index == key else None)
                 far = near if nxt == key else cached_depth(nxt, full if index == nxt else None)
                 if near is None:
@@ -650,9 +704,10 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
 
                     depth = cv2.resize(depth, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
             quilt = weave_panel(
-                render_arrays(photo, list(photo.layers), preset, rgb, depth),
+                render_arrays(view, view_layers, preset, rgb, depth),
                 int(layout["columns"]),
                 int(layout["rows"]),
+                calibration,
             )
             if encoder is None:
                 encoder = open_encoder(settings, part, int(quilt.shape[1]), int(quilt.shape[0]), fps, crf)
