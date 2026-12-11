@@ -129,6 +129,16 @@ def _ensure_columns(engine) -> None:
         if photo_rows and "saved_at" not in photo_names:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN saved_at DATETIME")
             connection.exec_driver_sql("UPDATE photos SET saved_at = updated_at WHERE saved_at IS NULL")
+        keyframe_rows = connection.exec_driver_sql("PRAGMA table_info(keyframes)").fetchall()
+        keyframe_names = {row[1] for row in keyframe_rows}
+        if keyframe_rows and "regions_json" not in keyframe_names:
+            connection.exec_driver_sql("ALTER TABLE keyframes ADD COLUMN regions_json TEXT NOT NULL DEFAULT '{}'")
+        region_rows = connection.exec_driver_sql("PRAGMA table_info(depth_regions)").fetchall()
+        region_names = {row[1] for row in region_rows}
+        if region_rows and "own_depth" not in region_names:
+            connection.exec_driver_sql("ALTER TABLE depth_regions ADD COLUMN own_depth BOOLEAN NOT NULL DEFAULT 0")
+        if region_rows and "local_depth" not in region_names:
+            connection.exec_driver_sql("ALTER TABLE depth_regions ADD COLUMN local_depth BOOLEAN NOT NULL DEFAULT 0")
         if photo_rows and "rendered_at" not in photo_names:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN rendered_at DATETIME")
             connection.exec_driver_sql(

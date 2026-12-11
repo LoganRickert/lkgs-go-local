@@ -1,6 +1,6 @@
 /** Keep this list in step with server/app/services/keyframes.py. */
 
-import type { Keyframe, Layer, Photo } from "./api";
+import type { DepthRegion, Keyframe, Layer, Photo } from "./api";
 
 export type FieldMode = "number" | "hold";
 
@@ -80,6 +80,17 @@ export function fieldsFor(kind: string): FieldDef[] {
   return [...COMMON_FIELDS, ...(LAYER_EXTRAS[kind] ?? [])];
 }
 
+/** Keep in step with REGION_FIELDS in server/app/services/keyframes.py. */
+export const REGION_FIELDS: FieldDef[] = [
+  { name: "x", mode: "number" },
+  { name: "y", mode: "number" },
+  { name: "w", mode: "number" },
+  { name: "h", mode: "number" },
+  { name: "focus", mode: "number" },
+  { name: "depth_scale", mode: "number" },
+  { name: "depth_ease", mode: "number" },
+];
+
 export function layerKey(layer: Layer, index: number): string {
   if (layer.id) return String(layer.id);
   if (layer.localKey) return layer.localKey;
@@ -104,12 +115,25 @@ export function overlayKeyframe(photo: Photo, moment: number): Photo {
     depth_scale: Number(framing.depth_scale),
     depth_ease: Number(framing.depth_ease),
     layers: photo.layers.map((layer, index) => overlayLayer(keyframes, layer, index, moment, times)),
+    depth_regions: (photo.depth_regions ?? []).map((region, index) => overlayRegion(keyframes, region, index, moment, times)),
   };
 }
 
 export function writeFraming(keyframes: Keyframe[], moment: number, patch: Record<string, number>): Keyframe[] {
   return writeFields(keyframes, moment, (row) => {
     row.framing = { ...row.framing, ...patch };
+  });
+}
+
+export function writeRegion(
+  keyframes: Keyframe[],
+  moment: number,
+  key: string,
+  patch: Record<string, number>,
+): Keyframe[] {
+  return writeFields(keyframes, moment, (row) => {
+    const regions = row.regions ?? {};
+    row.regions = { ...regions, [key]: { ...(regions[key] ?? {}), ...patch } };
   });
 }
 
@@ -128,6 +152,39 @@ export function framingSet(keyframes: Keyframe[], moment: number, name: string):
   const stamp = ms(moment);
   const row = keyframes.find((item) => ms(item.time) === stamp);
   return Boolean(row && Object.prototype.hasOwnProperty.call(row.framing, name));
+}
+
+export function regionKey(region: DepthRegion, index: number): string {
+  if (region.id) return String(region.id);
+  if (region.localKey) return region.localKey;
+  return `index:${index}`;
+}
+
+export function regionSet(keyframes: Keyframe[], moment: number, key: string, name: string): boolean {
+  const stamp = ms(moment);
+  const row = keyframes.find((item) => ms(item.time) === stamp);
+  const fields = row?.regions?.[key];
+  return Boolean(fields && Object.prototype.hasOwnProperty.call(fields, name));
+}
+
+export function clearRegion(keyframes: Keyframe[], moment: number, key: string, name: string): Keyframe[] {
+  const stamp = ms(moment);
+  const next: Keyframe[] = [];
+  for (const row of keyframes) {
+    const fields = row.regions?.[key];
+    if (ms(row.time) !== stamp || !fields || !Object.prototype.hasOwnProperty.call(fields, name)) {
+      next.push(row);
+      continue;
+    }
+    const kept = { ...fields };
+    delete kept[name];
+    const regions = { ...(row.regions ?? {}) };
+    if (Object.keys(kept).length === 0) delete regions[key];
+    else regions[key] = kept;
+    if (Object.keys(row.framing).length === 0 && Object.keys(row.layers).length === 0 && Object.keys(regions).length === 0) continue;
+    next.push({ ...row, regions });
+  }
+  return next;
 }
 
 export function layerSet(keyframes: Keyframe[], moment: number, key: string, name: string): boolean {
@@ -151,7 +208,7 @@ export function clearLayer(keyframes: Keyframe[], moment: number, key: string, n
     const layers = { ...row.layers };
     if (Object.keys(kept).length === 0) delete layers[key];
     else layers[key] = kept;
-    if (Object.keys(row.framing).length === 0 && Object.keys(layers).length === 0) continue;
+    if (Object.keys(row.framing).length === 0 && Object.keys(layers).length === 0 && Object.keys(row.regions ?? {}).length === 0) continue;
     next.push({ ...row, layers });
   }
   return next;
@@ -167,7 +224,7 @@ export function clearFraming(keyframes: Keyframe[], moment: number, name: string
     }
     const framing = { ...row.framing };
     delete framing[name];
-    if (Object.keys(framing).length === 0 && Object.keys(row.layers).length === 0) continue;
+    if (Object.keys(framing).length === 0 && Object.keys(row.layers).length === 0 && Object.keys(row.regions ?? {}).length === 0) continue;
     next.push({ ...row, framing });
   }
   return next;
@@ -178,20 +235,61 @@ export function dropKeyframe(keyframes: Keyframe[], moment: number): Keyframe[] 
   return keyframes.filter((row) => ms(row.time) !== stamp);
 }
 
+/** Next preview time in this direction. One interval, or the next saved keyframe, whichever comes first. The result stays inside the clip. */
+export function nearestStop(moment: number, direction: -1 | 1, interval: number, marks: number[], start: number, end: number): number | null {
+  const epsilon = 0.0005;
+  if (direction < 0 && moment <= start + epsilon) return null;
+  if (direction > 0 && moment >= end - epsilon) return null;
+  const options: number[] = [];
+  const byInterval = moment + direction * interval;
+  const inside = (time: number) => direction > 0
+    ? time > moment + epsilon && time <= end + epsilon
+    : time < moment - epsilon && time >= start - epsilon;
+  if (inside(byInterval)) options.push(byInterval);
+  let keyTime: number | null = null;
+  for (const mark of marks) {
+    if (!inside(mark)) continue;
+    if (keyTime === null || (direction > 0 ? mark < keyTime : mark > keyTime)) keyTime = mark;
+  }
+  if (keyTime !== null) options.push(keyTime);
+  if (!options.length) return null;
+  return direction > 0 ? Math.min(...options) : Math.max(...options);
+}
+
 export function applyChecked(
   keyframes: Keyframe[],
   moment: number,
-  checked: { framing: Record<string, number | string | boolean>; layers: Record<string, Record<string, number | string | boolean>> },
+  checked: {
+    framing: Record<string, number | string | boolean>;
+    layers: Record<string, Record<string, number | string | boolean>>;
+    regions?: Record<string, Record<string, number>>;
+  },
   direction: "left" | "right" | "all",
 ): Keyframe[] {
   const current = ms(moment);
   return keyframes.map((row) => {
     if (ms(row.time) === current || !inDirection(row.time, moment, direction)) return row;
+    const framing = { ...row.framing };
+    for (const [name, value] of Object.entries(checked.framing)) {
+      if (Object.prototype.hasOwnProperty.call(framing, name)) framing[name] = value;
+    }
     const layers = Object.fromEntries(Object.entries(row.layers).map(([key, fields]) => [key, { ...fields }]));
     for (const [key, fields] of Object.entries(checked.layers)) {
-      layers[key] = { ...(layers[key] ?? {}), ...fields };
+      const stored = layers[key];
+      if (!stored) continue;
+      for (const [name, value] of Object.entries(fields)) {
+        if (Object.prototype.hasOwnProperty.call(stored, name)) stored[name] = value;
+      }
     }
-    return { ...row, framing: { ...row.framing, ...checked.framing }, layers };
+    const regions = Object.fromEntries(Object.entries(row.regions ?? {}).map(([key, fields]) => [key, { ...fields }]));
+    for (const [key, fields] of Object.entries(checked.regions ?? {})) {
+      const stored = regions[key];
+      if (!stored) continue;
+      for (const [name, value] of Object.entries(fields)) {
+        if (Object.prototype.hasOwnProperty.call(stored, name)) stored[name] = value;
+      }
+    }
+    return { ...row, framing, layers, regions };
   });
 }
 
@@ -204,8 +302,19 @@ export function keyframesForSave(photo: Photo): Keyframe[] {
       const layer = photo.layers[index];
       layers[layer.id ? String(layer.id) : `index:${index}`] = fields;
     }
-    return { time: row.time, framing: row.framing, layers };
+    const regions: NonNullable<Keyframe["regions"]> = {};
+    for (const [key, fields] of Object.entries(row.regions ?? {})) {
+      const index = (photo.depth_regions ?? []).findIndex((region, item) => regionKey(region, item) === key);
+      if (index < 0) continue;
+      const region = photo.depth_regions[index];
+      regions[region.id ? String(region.id) : `index:${index}`] = fields;
+    }
+    return { time: row.time, framing: row.framing, layers, regions };
   });
+}
+
+export function depthLayerTitle(index: number): string {
+  return `Depth Layer ${index + 2}`;
 }
 
 export function layerTitle(layer: Layer): string {
@@ -242,6 +351,28 @@ export function formatField(name: string, value: unknown): string {
   if (name === "fit") return value === "cover" ? "Fill" : "Fit";
   const text = String(value ?? "");
   return text.length > 48 ? `${text.slice(0, 48)}…` : text;
+}
+
+function overlayRegion(keyframes: Keyframe[], region: DepthRegion, index: number, moment: number, times: number[]): DepthRegion {
+  const next = { ...region };
+  const key = regionKey(region, index);
+  for (const field of REGION_FIELDS) {
+    const value = resolve("number", regionNumber(region, field.name), regionEvents(keyframes, key, field.name), moment, times);
+    Object.assign(next, { [field.name]: Number(value) });
+  }
+  return next;
+}
+
+function regionNumber(region: DepthRegion, name: string): number {
+  const value = region[name as keyof DepthRegion];
+  return typeof value === "number" ? value : 0;
+}
+
+function regionEvents(keyframes: Keyframe[], key: string, name: string) {
+  return keyframes
+    .filter((row) => row.regions?.[key] && Object.prototype.hasOwnProperty.call(row.regions[key], name))
+    .map((row) => ({ time: row.time, value: row.regions?.[key][name] ?? 0 }))
+    .sort((a, b) => a.time - b.time);
 }
 
 function overlayLayer(keyframes: Keyframe[], layer: Layer, index: number, moment: number, times: number[]): Layer {
@@ -331,10 +462,15 @@ function layerEvents(keyframes: Keyframe[], key: string, name: string) {
 
 function writeFields(keyframes: Keyframe[], moment: number, edit: (row: Keyframe) => void): Keyframe[] {
   const stamp = ms(moment);
-  const next = keyframes.map((row) => ({ ...row, framing: { ...row.framing }, layers: { ...row.layers } }));
+  const next = keyframes.map((row) => ({
+    ...row,
+    framing: { ...row.framing },
+    layers: { ...row.layers },
+    regions: { ...(row.regions ?? {}) },
+  }));
   let row = next.find((item) => ms(item.time) === stamp);
   if (!row) {
-    row = { time: moment, framing: {}, layers: {} };
+    row = { time: moment, framing: {}, layers: {}, regions: {} };
     next.push(row);
     next.sort((a, b) => a.time - b.time);
   }

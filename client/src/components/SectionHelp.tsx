@@ -1,6 +1,7 @@
+import { ChevronsDown, ChevronsUp, X } from "lucide-react";
 import { useEffect, useRef } from "react";
 
-export type EditorSection = "output" | "keyframes" | "framing" | "details" | "adjustments" | "layers";
+export type EditorSection = "output" | "keyframes" | "picture" | "details" | "adjustments" | "layers";
 
 type HelpFlags = {
   video: boolean;
@@ -11,14 +12,39 @@ type HelpFlags = {
 
 type HelpItem = { name: string; body: string };
 
-export function PanelHeading({ id, title, onHelp }: { id: string; title: string; onHelp: () => void }) {
+export function PanelHeading({
+  id,
+  title,
+  open,
+  onToggle,
+  onHelp,
+}: {
+  id: string;
+  title: string;
+  open: boolean;
+  onToggle: () => void;
+  onHelp: () => void;
+}) {
   return (
     <div className="panel-head">
       <h2 id={id}>{title}</h2>
-      <button type="button" className="panel-help" onClick={onHelp}>
-        Help
-        <span className="sr-only"> for {title}</span>
-      </button>
+      <div className="panel-head-actions">
+        <button type="button" className="panel-help" onClick={onHelp}>
+          Help
+          <span className="sr-only"> for {title}</span>
+        </button>
+        <button
+          type="button"
+          className="secondary icon-button panel-toggle"
+          aria-expanded={open}
+          aria-controls={id.replace(/-heading$/, "-section")}
+          title={open ? `Collapse ${title}.` : `Expand ${title}.`}
+          aria-label={open ? `Collapse ${title}` : `Expand ${title}`}
+          onClick={onToggle}
+        >
+          {open ? <ChevronsDown size={18} strokeWidth={1.75} aria-hidden="true" /> : <ChevronsUp size={18} strokeWidth={1.75} aria-hidden="true" />}
+        </button>
+      </div>
     </div>
   );
 }
@@ -46,6 +72,7 @@ export function EditorHelp({
           <div className="panel-head">
             <h2 id="editor-help-title">{topic.title}</h2>
             <button type="button" className="secondary" onClick={() => dialog.current?.close()}>
+              <X size={18} strokeWidth={1.75} aria-hidden="true" />
               Close
             </button>
           </div>
@@ -67,7 +94,7 @@ export function EditorHelp({
 function helpTopic(section: EditorSection, flags: HelpFlags): { title: string; intro: string; items: HelpItem[] } {
   if (section === "output") return { title: "Output", intro: outputIntro(flags), items: outputItems(flags) };
   if (section === "keyframes") return { title: "Keyframes", intro: keyframeIntro(), items: keyframeItems() };
-  if (section === "framing") return { title: "Framing", intro: framingIntro(flags), items: framingItems(flags) };
+  if (section === "picture") return { title: "Picture", intro: pictureIntro(flags), items: [...pictureItems(flags), ...depthItems(flags)] };
   if (section === "details") return { title: "Details", intro: "These fields describe the item in the library and how it is named on the Go.", items: detailItems(flags) };
   if (section === "adjustments") {
     return {
@@ -85,8 +112,8 @@ function helpTopic(section: EditorSection, flags: HelpFlags): { title: string; i
 
 function outputIntro(flags: HelpFlags): string {
   if (flags.quilt) return "Save stores the library fields. The uploaded sheet stays as it is.";
-  if (flags.video) return "Save stores the settings. Render builds the video the Go plays. Send the file after it exists.";
-  return "Save builds the quilt the Go shows. Send it after that file exists.";
+  if (flags.video) return "Save stores the settings. Sync Photo and Display Photo use the current frame. Render builds the video. Sync Video sends that file. Display Video puts it on the device.";
+  return "Save builds the quilt the Go shows. Sync sends that file. Display puts it on the device.";
 }
 
 function outputItems(flags: HelpFlags): HelpItem[] {
@@ -101,56 +128,56 @@ function outputItems(flags: HelpFlags): HelpItem[] {
     },
   ];
   if (flags.video) {
-    items.push({
-      name: "Render",
-      body: "Builds the mp4 that is sent to the Go. The device selected under Send supplies the calibration baked into each frame when that file is valid. Otherwise the built-in sample calibration is used. Only one video renders at a time. Another video waits until it finishes. A photo can be prepared between frames, and the video then continues. A send uses a separate queue, so it does not wait for the render and does not pause it.",
-    });
-  }
-  items.push({
-    name: flags.video ? "Download Video" : "Download Quilt",
-    body: flags.video
-      ? "The download icon. It saves the last finished mp4. It is off while this video is rendering. When a new render is only waiting, it still saves the last finished file. There is nothing to download until the first render finishes."
-      : "The download icon. It saves the quilt image. When the sidecar is the standard description this app writes, that file is left out. A sidecar you uploaded that differs from that description is packed with the image in a zip.",
-  });
-  items.push(
-    {
-      name: "Send",
-      body: "Shown when this library knows a device. It opens the device list and the buttons under it. Pick the device, then send.",
-    },
-    {
-      name: "Device",
-      body: "The Go that receives this item.",
-    },
-    {
-      name: "Sync Photo",
-      body: flags.video
-        ? "Sends the current frame as one image. No sidecar, deck, or playlist file is uploaded. Use it to check focus without playing the clip. It stays off until depth for this frame is done. The name is display_qs11x6a0.56, or the unique name when Unique Name on Device is on. The status shows the percent, about how long is left, and a bar fills as the file goes out. Refreshing the page keeps that bar while the Go is still downloading."
-        : "Sends this image. No sidecar, deck, or playlist file is uploaded. The name is display_qs11x6a0.56, or the unique name when Unique Name on Device is on. The status shows the percent, about how long is left, and a bar fills as the file goes out. Refreshing the page keeps that bar while the Go is still downloading.",
-    },
-  );
-  if (flags.video) {
-    items.push({
-      name: "Sync Video",
-      body: "Sends this mp4. No deck or playlist file is uploaded. The name is display_video_qs11x6a0.56.mp4, or the unique name when Unique Name on Device is on. The button stays on Sending until the Go has taken every byte. The status shows the percent, about how long is left, and a bar fills as the file goes out. Refreshing the page keeps that bar while the Go is still downloading. A large video can take several minutes. The picture on the Go changes after that download, when the player restarts.",
-    });
-  }
-  if (flags.video) {
     items.push(
       {
-        name: "Sync Playlist Photo",
+        name: "Sync Photo",
+        body: "Sends the current frame as one image. No sidecar, deck, or playlist file is uploaded. Use it to check focus without playing the clip. It stays off until depth for this frame is done. The name is display_qs11x6a0.56, or the unique name when Unique Name on Device is on.",
+      },
+      {
+        name: "Display Photo",
         body: "Uploads a new server.deck. The deck has one card, the current frame. The image and currentlyPlaying.json are not uploaded.",
       },
       {
-        name: "Sync Playlist Video",
+        name: "Render",
+        body: "Builds the mp4 that is sent to the Go. The device selected in this section supplies the calibration baked into each frame when that file is valid. Otherwise the built-in sample calibration is used. Only one video renders at a time. Another video waits until it finishes. A photo can be prepared between frames, and the video then continues. A send uses a separate queue, so it does not wait for the render and does not pause it.",
+      },
+      {
+        name: "Sync Video",
+        body: "Sends this mp4. No deck or playlist file is uploaded. The name is display_video_qs11x6a0.56.mp4, or the unique name when Unique Name on Device is on. The button stays on Sending until the Go has taken every byte. The status shows the percent, about how long is left, and a bar fills as the file goes out. Refreshing the page keeps that bar while the Go is still downloading. A large video can take several minutes. The picture on the Go changes after that download, when the player restarts.",
+      },
+      {
+        name: "Display Video",
         body: "Uploads a new server.deck. The deck has one card, this video. The video and currentlyPlaying.json are not uploaded.",
       },
     );
   } else {
-    items.push({
-      name: "Sync Playlist",
-      body: "Uploads a new server.deck. The deck has one card, this photo. The photo and currentlyPlaying.json are not uploaded.",
-    });
+    items.push(
+      {
+        name: "Sync",
+        body: "Sends this image. No sidecar, deck, or playlist file is uploaded. The name is display_qs11x6a0.56, or the unique name when Unique Name on Device is on. The status shows the percent, about how long is left, and a bar fills as the file goes out. Refreshing the page keeps that bar while the Go is still downloading.",
+      },
+      {
+        name: "Display",
+        body: "Uploads a new server.deck. The deck has one card, this photo. The photo and currentlyPlaying.json are not uploaded.",
+      },
+    );
   }
+  items.push(
+    {
+      name: "Device",
+      body: "The Go that receives this item. It sits under the icon rows.",
+    },
+    {
+      name: "Download Original",
+      body: "Saves the file you uploaded.",
+    },
+    {
+      name: "Download Quilt",
+      body: flags.video
+        ? "Saves the last finished mp4. It is off while this video is rendering. When a new render is only waiting, it still saves the last finished file. There is nothing to download until the first render finishes."
+        : "Saves the quilt image. When the sidecar is the standard description this app writes, that file is left out. A sidecar you uploaded that differs from that description is packed with the image in a zip.",
+    },
+  );
   if (flags.video) {
     items.push(
       {
@@ -167,7 +194,7 @@ function outputItems(flags: HelpFlags): HelpItem[] {
       },
       {
         name: "Saved and Rendered",
-        body: "The two lines at the bottom of this section. Saved is the last time the settings were stored. Rendered is the last time the mp4 was built. Saving a video leaves Rendered where it was.",
+        body: "Saved and Rendered sit under the downloads. Saved is the last time the settings were stored. Rendered is the last time the mp4 was built. Saving a video leaves Rendered where it was.",
       },
     );
   }
@@ -175,29 +202,29 @@ function outputItems(flags: HelpFlags): HelpItem[] {
 }
 
 function keyframeIntro(): string {
-  return "Keyframes are off until you turn them on. While they are off, Framing and Layers edit the whole video, and a render ignores any saved steps. Times are seconds from the start of the file. Start and End only choose which part is rendered. They do not move or delete keyframes.";
+  return "Keyframes are off until you turn them on. While they are off, Picture and Layers edit the whole video, and a render ignores any saved steps. Times are seconds from the start of the file. Start and End only choose which part is rendered. They do not move or delete keyframes.";
 }
 
 function keyframeItems(): HelpItem[] {
   return [
-    { name: "Use Keyframes", body: "Turn this on to store X Position, Y Position, Zoom, Focus, VR rotation, Depth, Depth Ease, and layer fields on the step you are editing. The video keeps its current values as the defaults. A time with no saved step uses the previous step, or those defaults when nothing earlier exists. A number field blends from the value shown on one step to the next, including the default when that step did not change the field. Before the first saved step, the default holds." },
-    { name: "Interval (seconds)", body: "How far apart the keyframe numbers land. 1 means keyframe 4 is 4 seconds into the file. 30 means keyframe 1 is 30 seconds into the file. Changing the interval does not delete steps you already saved. They stay at their times and still blend." },
-    { name: "Keyframe", body: "The step number, counted in intervals from the start of the file. Keyframe 4 at a 1 second interval is 4 seconds in. You can open a step before Start or after End, so a short snippet can later use keyframes from the rest of a long video." },
-    { name: "Clear Keyframe", body: "A blue diamond sits at the right of X Position, Y Position, Zoom, Focus, Depth, Depth Ease, and Rotation, and at the right of a layer control this step stores, when this step has its own value. Click it to remove that value. The control then follows the previous step, or the video default. Other values on the step stay. The picture file and Enabled are not steps, so they have no diamond." },
-    { name: "Left Frame", body: "Under the preview, while keyframes are on. Moves to the previous step. It is off when this step is at Start." },
-    { name: "Right Frame", body: "Under the preview, while keyframes are on. Moves to the next step. It is off when the next step would pass End." },
-    { name: "Apply a Current Setting to All Keyframes", body: "Opens the values on this step. Check the fields you want to copy. Select All in the header checks every field. When every field is already checked, that button becomes Clear All and clears them. Each section has its own Select All, which does the same for that section only. Apply Left writes the checked fields onto saved steps before this one. Apply Right writes them onto saved steps after this one. Apply All writes them onto every saved step. This step is left as it is. Steps you have not edited are not created. Cancel closes the list." },
-    { name: "Reset Keyframe", body: "Asks first, then deletes the saved step at this time. The controls fall back to the previous step, or to the video defaults. The next edit creates a new step. Nothing is stored just by opening a step. Cancel keeps the step." },
-    { name: "Reset All Keyframes", body: "Asks first, then deletes every saved step and opens the keyframe at Start. The video goes back to its default framing and layers. Cancel keeps the saved steps." },
+    { name: "Use Keyframes", body: "Turn this on to store X Position, Y Position, Zoom, Focus, VR rotation, Depth, Depth Ease, depth layer boxes, and layer fields on the step you are editing. The video keeps its current values as the defaults. A time with no saved step uses the previous step, or those defaults when nothing earlier exists. A number field blends from the value shown on one step to the next, including the default when that step did not change the field. Before the first saved step, the default holds. Adding or removing a depth layer is not a keyframe." },
+    { name: "Interval (seconds)", body: "How far Left Frame and Right Frame move when no saved keyframe is closer. 1 is one second. Type a number, including a fraction such as 0.5, and leave the field to keep it. The smallest value is 0.1 seconds and the largest is 3600. Changing the interval does not delete steps you already saved. They stay at their times and still blend." },
+    { name: "Frame", body: "The frame you are on, counted from 0 at the start of the file. It uses the video frame rate in Settings. At 12 fps, frame 24 is 2 seconds in. Type a number to open that frame. A number past End stops at End. At 24 fps, an End of 60 seconds stops at frame 1440." },
+    { name: "Clear Keyframe", body: "A blue diamond sits at the right of X Position, Y Position, Zoom, Focus, Depth, Depth Ease, and Rotation, and at the right of a depth layer or layer control this step stores, when this step has its own value. Click it to remove that value. The control then follows the previous step, or the video default. Other values on the step stay. The picture file and Enabled are not steps, so they have no diamond." },
+    { name: "Left Frame", body: "Under the preview, while keyframes are on. Moves back one interval, or to the previous saved keyframe when that is closer. It is off at Start." },
+    { name: "Right Frame", body: "Under the preview, while keyframes are on. Moves forward one interval, or to the next saved keyframe when that is closer. It is off when that stop would pass End." },
+    { name: "Apply a Current Setting to All Keyframes", body: "Opens the values on this step. Check the fields you want to copy. Select All in the header checks every field. When every field is already checked, that button becomes Clear All and clears them. Each section has its own Select All, which does the same for that section only. Apply Left updates saved keyframes before this one. Apply Right updates saved keyframes after this one. Apply All updates every saved keyframe. A field is copied only when that keyframe already stores it. This step is left as it is. No new keyframe is created. Cancel closes the list." },
+    { name: "Reset Keyframe", body: "Asks first, then deletes the saved step at this time. You stay on this frame. The controls fall back to the previous step, or to the video defaults. The next edit creates a new step. Nothing is stored just by opening a frame. Cancel keeps the step." },
+    { name: "Reset All Keyframes", body: "Asks first, then deletes every saved step and opens the frame at Start. The video goes back to its default framing and layers. Cancel keeps the saved steps." },
   ];
 }
 
-function framingIntro(flags: HelpFlags): string {
+function pictureIntro(flags: HelpFlags): string {
   const eye = flags.stereo && !flags.vr180 ? " The frame shows the left eye. That eye is square for a side by side pair." : "";
-  return `The preview is the framed photo, flat or as a depth relief. It is the crop, and the Go shows the quilt built from it. Drag the preview, when no layer is selected, to pan.${eye}`;
+  return `The preview is the framed photo, flat or as a depth relief. It is the crop, and the Go shows the quilt built from it. Drag the preview, when no layer and no depth layer is selected, to pan.${eye} Depth layers sit in this section. Full Frame covers the whole picture. An added box replaces Focus, Depth, and Depth Ease inside that box, and a later box wins where they overlap. Collapsing this section leaves the Full Frame focus slider.`;
 }
 
-function framingItems(flags: HelpFlags): HelpItem[] {
+function pictureItems(flags: HelpFlags): HelpItem[] {
   const items: HelpItem[] = [
     {
       name: "Fit to Screen",
@@ -209,7 +236,7 @@ function framingItems(flags: HelpFlags): HelpItem[] {
     },
     {
       name: "2D View",
-      body: "Under the preview. Shows the flat framed photo. This is where you drag to pan, and where a selected layer can be moved.",
+      body: "Under the preview. Shows the flat framed photo. This is where you drag to pan, and where a selected layer or depth layer can be moved.",
     },
     {
       name: "3D View",
@@ -233,7 +260,7 @@ function framingItems(flags: HelpFlags): HelpItem[] {
     items.push(
       {
         name: "Start (seconds)",
-        body: "The first second of the clip. Changing the start builds a new first frame when you save. Focus, depth, and the end time wait until you render.",
+        body: "The first second of the clip. The preview moves to that frame. Saving stores the new start, and the rendered video uses it the next time you render.",
       },
       {
         name: "End (seconds)",
@@ -244,31 +271,15 @@ function framingItems(flags: HelpFlags): HelpItem[] {
   items.push(
     {
       name: "X Position",
-      body: "From -1.00 to 1.00. While black remains beside the photo, this slides the photo across the tile. 0.00 is centered, -1.00 pins it to the left, and 1.00 pins it to the right. After Zoom fills that direction, it moves the crop instead. Dragging the preview, when no layer is selected, sets this too.",
+      body: "From -1.00 to 1.00. While black remains beside the photo, this slides the photo across the tile. 0.00 is centered, -1.00 pins it to the left, and 1.00 pins it to the right. After Zoom fills that direction, it moves the crop instead. Dragging the preview, when no layer and no depth layer is selected, sets this too.",
     },
     {
       name: "Y Position",
-      body: "From -1.00 to 1.00. While black remains above or below the photo, this slides the photo across the tile. 0.00 is centered, -1.00 pins it to the top, and 1.00 pins it to the bottom. After Zoom fills that direction, it moves the crop instead. Dragging the preview, when no layer is selected, sets this too.",
+      body: "From -1.00 to 1.00. While black remains above or below the photo, this slides the photo across the tile. 0.00 is centered, -1.00 pins it to the top, and 1.00 pins it to the bottom. After Zoom fills that direction, it moves the crop instead. Dragging the preview, when no layer and no depth layer is selected, sets this too.",
     },
     {
       name: "Zoom",
       body: "1.00 is Fit to Width. Raising it enlarges the photo across the tile, so the black bars shrink. It does not magnify inside the photo's own shape. Fit to Screen is the zoom where the photo first fills the tile. Past that, the crop has the tile's shape.",
-    },
-    {
-      name: "Focus",
-      body: "Where the height map sits on the glass. 0 is far and 1 is near. Pixels at this depth stay put. Pixels in front of it and behind it are what shift.",
-    },
-    {
-      name: "Show Focus",
-      body: "Draws a band on the preview at the focus depth. It is a guide on this page, and it does not cover layers behind it. Saving leaves it out, and it is never sent to the Go.",
-    },
-    {
-      name: "Depth",
-      body: "How strong the 3D is, from 0 to 200. It multiplies the distance from the focus. A new photo starts at Default Photo Depth in Settings, which is 75 until you change it. A new video starts at Default Video Depth, which is 40 until you change it. On the 3D view, a depth of 200 moves the mesh about as far as a depth of 25 used to. The Go uses the full shift.",
-    },
-    {
-      name: "Depth Ease",
-      body: "Off keeps a straight line, so the nearest ground shifts as hard as the subject. Raising it keeps that pop at the focus and eases the shift off in front and behind. 100% is the strongest ease. A new photo starts at Default Photo Depth Ease in Settings, and a new video starts at Default Video Depth Ease. Both start at 0, which is off, until you change them.",
     },
   );
   if (flags.stereo) {
@@ -280,6 +291,58 @@ function framingItems(flags: HelpFlags): HelpItem[] {
   return items;
 }
 
+function depthItems(flags: HelpFlags): HelpItem[] {
+  const depthStart = flags.video
+    ? "A new video starts at Default Video Depth, which is 40 until you change it, and at Default Video Depth Ease, which is 0 until you change it."
+    : "A new photo starts at Default Photo Depth in Settings, which is 75 until you change it, and at Default Photo Depth Ease, which is 0 until you change it.";
+  return [
+    {
+      name: "Full Frame",
+      body: "The required depth layer. It always covers the picture from the top left to the bottom right. Its Focus, Depth, and Depth Ease are the ones the quilt uses everywhere a later box does not cover.",
+    },
+    {
+      name: "Focus",
+      body: "Where the height map sits on the glass. 0 is far and 1 is near. Pixels at this depth stay put. Pixels in front of it and behind it are what shift. On an added layer, this applies only inside the box.",
+    },
+    {
+      name: "Show Focus",
+      body: "Draws a band for each depth layer at that layer's focus. Full Frame covers the whole picture, and each added layer is clipped to its box. It is a guide on this page, and it does not cover layers behind it. Saving leaves it out, and it is never sent to the Go.",
+    },
+    {
+      name: "Depth",
+      body: `How strong the 3D is, from 0 to 200. It multiplies the distance from the focus. ${depthStart} On the 3D view, a depth of 200 moves the mesh about as far as a depth of 25 used to. The Go uses the full shift.`,
+    },
+    {
+      name: "Depth Ease",
+      body: "Off keeps a straight line, so the nearest ground shifts as hard as the subject. Raising it keeps that pop at the focus and eases the shift off in front and behind. 100% is the strongest ease. A new photo starts at Default Photo Depth Ease in Settings, and a new video starts at Default Video Depth Ease. Both start at 0, which is off, until you change them.",
+    },
+    {
+      name: "Own Depth",
+      body: "Estimates a separate height map from only that box, so people and objects outside it do not set near and far. It stays off until you turn it on. The preview updates when you turn it on, move the box, or change the frame. It is not a keyframe.",
+    },
+    {
+      name: "Local Depth",
+      body: "Stretches the height already measured inside the box to that box's own near and far. A deeper part of the frame no longer squeezes this one, and a change there does not move this one between frames. It does not run another depth estimate. It is not a keyframe.",
+    },
+    {
+      name: "Add Depth Layer",
+      body: "Adds a centered box with the same Focus, Depth, and Depth Ease as Full Frame, so the picture does not change until you edit it. Move selects it. Drag the box on the 2D preview, or use the corner handle to resize it.",
+    },
+    {
+      name: "Collapse and Expand",
+      body: "Collapse hides that layer's box, Depth, Depth Ease, Own Depth, and Local Depth, and leaves the Focus slider. Expand shows the rest. Layers already on the photo start collapsed. A layer you just add starts expanded. It stays on the picture either way.",
+    },
+    {
+      name: "Up and Down",
+      body: "Change which added layer wins where boxes overlap. Down puts a layer later, so it wins. Full Frame stays underneath.",
+    },
+    {
+      name: "Remove",
+      body: "Asks first, then deletes that added depth layer. Cancel keeps it. Full Frame cannot be removed.",
+    },
+  ];
+}
+
 function detailItems(flags: HelpFlags): HelpItem[] {
   const items: HelpItem[] = [
     { name: "Title", body: "The name in the library and in the heading of this page." },
@@ -287,7 +350,7 @@ function detailItems(flags: HelpFlags): HelpItem[] {
     { name: "Tags", body: "Words for filtering the library. Separate them with commas." },
     {
       name: "Unique Name on Device",
-      body: "When this is on, Sync Photo, Sync Video, Play Playlist, and Sync Playlist use this item's own filename. When it is off, they use the display_ names. A new photo or video starts from Default Unique Name on Device in Settings, which is off until you change it. Play uploads a file when the rendered quilt is newer than the last send. Saving a video leaves the mp4 where it was, so Play leaves that video on the Go. Sync Playlist leaves a unique file that is already on the Go where it is.",
+      body: "When this is on, Sync, Display, Sync Photo, Display Photo, Sync Video, Display Video, Play Playlist, and Sync Playlist use this item's own filename. When it is off, they use the display_ names. A new photo or video starts from Default Unique Name on Device in Settings, which is off until you change it. Play uploads a file when the rendered quilt is newer than the last send. Saving a video leaves the mp4 where it was, so Play leaves that video on the Go. Sync Playlist leaves a unique file that is already on the Go where it is.",
     },
     {
       name: "Discontinuous 3D Model",

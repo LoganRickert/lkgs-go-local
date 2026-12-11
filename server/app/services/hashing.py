@@ -5,6 +5,7 @@ import json
 from typing import Any
 
 from app.models import Layer, Photo
+from app.services.depth_regions import regions_of
 from app.services.keyframes import parsed_keyframes
 
 
@@ -72,6 +73,7 @@ def settings_payload(photo: Photo, layers: list[Layer]) -> dict[str, Any]:
             if getattr(photo, "stereo_pack", None)
             else {}
         ),
+        **_region_payload(photo),
         **_keyframe_payload(photo),
         "layers": [
             {
@@ -119,6 +121,32 @@ def _image_payload(layer: Layer) -> dict[str, Any]:
     return {"asset": getattr(layer, "asset", None) or "", "fit": fit}
 
 
+def _region_payload(photo: Photo) -> dict[str, Any]:
+    """Omitted when the full frame is the only depth layer, so old quilts keep their hash."""
+
+    regions = regions_of(photo)
+    if not regions:
+        return {}
+    items = []
+    for index, region in enumerate(regions):
+        item = {
+            "x": round(float(region.x), 4),
+            "y": round(float(region.y), 4),
+            "w": round(float(region.w), 4),
+            "h": round(float(region.h), 4),
+            "focus": round(float(region.focus), 4),
+            "depth_scale": round(float(region.depth_scale), 4),
+            "depth_ease": round(float(getattr(region, "depth_ease", 0) or 0), 4),
+            "order": index if getattr(region, "sort_order", None) is None else int(region.sort_order),
+        }
+        if bool(getattr(region, "own_depth", False)):
+            item["own_depth"] = True
+        if bool(getattr(region, "local_depth", False)):
+            item["local_depth"] = True
+        items.append(item)
+    return {"depth_regions": items}
+
+
 def _keyframe_payload(photo: Photo) -> dict[str, Any]:
     """Omitted while keyframes are off, so an existing video keeps its hash."""
 
@@ -126,13 +154,14 @@ def _keyframe_payload(photo: Photo) -> dict[str, Any]:
         return {}
     rows = []
     for row in parsed_keyframes(photo):
-        rows.append(
-            {
-                "time": round(float(row["time"]), 3),
-                "framing": row["framing"],
-                "layers": row["layers"],
-            }
-        )
+        item = {
+            "time": round(float(row["time"]), 3),
+            "framing": row["framing"],
+            "layers": row["layers"],
+        }
+        if row.get("regions"):
+            item["regions"] = row["regions"]
+        rows.append(item)
     return {
         "keyframes_enabled": True,
         "keyframe_interval": round(float(getattr(photo, "keyframe_interval", 1) or 1), 4),

@@ -266,6 +266,10 @@ def test_generic_quilt_downloads_as_the_image():
     assert downloaded.headers["content-type"].startswith("image/png")
     assert "attachment" in downloaded.headers["content-disposition"]
     assert downloaded.content == raw.getvalue()
+    original = client.get(f"/api/photos/{photo_id}/original")
+    assert original.status_code == 200, original.text
+    assert "attachment" in original.headers["content-disposition"]
+    assert original.content == raw.getvalue()
 
     custom = client.post(
         "/api/photos/quilt",

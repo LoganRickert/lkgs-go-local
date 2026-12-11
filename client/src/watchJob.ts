@@ -5,9 +5,8 @@ export async function watchJob(
   onMessage: (message: string) => void,
   options: { cancelled: () => boolean; alive: () => boolean; onProgress?: (sent: number, total: number) => void },
 ): Promise<"done" | "cancelled" | "stopped"> {
-  const started = Date.now();
   let cancelSent = false;
-  while (Date.now() - started < 360000) {
+  while (true) {
     if (!options.alive()) return "stopped";
     if (options.cancelled() && !cancelSent) {
       cancelSent = true;
@@ -22,7 +21,6 @@ export async function watchJob(
     if (job.status === "cancelled") return "cancelled";
     if (job.status === "done") return "done";
     if (job.status === "failed" || job.error) throw new Error(job.error || "The send failed");
-    await new Promise((resolve) => window.setTimeout(resolve, 700));
+    await new Promise((resolve) => window.setTimeout(resolve, 1000));
   }
-  throw new Error("The send is still running");
 }

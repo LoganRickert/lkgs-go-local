@@ -7,7 +7,7 @@ from pathlib import Path
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import Activity, Device, Job, Layer, Photo, Playlist, PlaylistItem
+from app.models import Activity, DepthRegion, Device, Job, Layer, Photo, Playlist, PlaylistItem
 from app.services.lenticular import calibration_serial
 from app.services.library_store import parse_tags
 from app.services.publish import transfer_progress
@@ -155,6 +155,7 @@ def photo_out(session: Session, photo: Photo, duplicate_of: int | None = None) -
         "created_at": stamp(photo.created_at),
         "updated_at": stamp(photo.updated_at),
         "layers": [layer_out(layer) for layer in photo.layers],
+        "depth_regions": [depth_region_out(region) for region in getattr(photo, "depth_regions", []) or []],
         "playlist_ids": list(
             session.scalars(select(PlaylistItem.playlist_id).where(PlaylistItem.photo_id == photo.id))
         ),
@@ -178,7 +179,33 @@ def _keyframe_out(row) -> dict:
         framing = {}
     if not isinstance(layers, dict):
         layers = {}
-    return {"time": float(row.time), "framing": framing, "layers": layers}
+    return {"time": float(row.time), "framing": framing, "layers": layers, "regions": _load_regions(row)}
+
+
+def depth_region_out(region: DepthRegion) -> dict:
+    return {
+        "id": region.id,
+        "x": region.x,
+        "y": region.y,
+        "w": region.w,
+        "h": region.h,
+        "focus": region.focus,
+        "depth_scale": region.depth_scale,
+        "depth_ease": float(getattr(region, "depth_ease", 0) or 0),
+        "own_depth": bool(getattr(region, "own_depth", False)),
+        "local_depth": bool(getattr(region, "local_depth", False)),
+        "sort_order": region.sort_order,
+    }
+
+
+def _load_regions(row) -> dict:
+    try:
+        loaded = json.loads(getattr(row, "regions_json", None) or "{}")
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    return {str(key): value for key, value in loaded.items() if isinstance(value, dict)}
 
 
 def playlist_out(session: Session, playlist: Playlist, with_items: bool = False) -> dict:

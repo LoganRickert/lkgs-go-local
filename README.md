@@ -74,11 +74,11 @@ If you already have a quilt, use **Upload Quilt** instead of the photo drop area
 
 ### Videos
 
-Drop an MP4, M4V, MKV, or MOV on **Upload**. Photos in the same drop go first. A dialog asks which part of the video to keep. The server stores that clip and estimates depth for the first frame, so the editor can show focus and depth before the rest of the clip is rendered.
+Drop an MP4, M4V, MKV, or MOV on **Upload**. Photos in the same drop go first. A dialog asks which part of the video to keep. The server stores that clip and estimates depth for the first frame, so the editor can show focus and depth before the rest of the clip is rendered. In the editor, changing **Start** moves the preview to that second. **Frame** counts from 0 using the video frame rate in **Settings**, and a number past **End** stops there. At 24 fps, an End of 60 seconds stops at frame 1440.
 
-Choose **Save** to store the settings and the first frame height map. Choose **Render**, next to Save, to build the video that is sent to the Go. One video renders at a time. The status line shows the frame and how long is left. A second video waits. **Cancel Render** stops the one that is running or waiting. **Download Video** stays off while that render is running. If a new render is only waiting, download saves the last finished video as an MP4.
+Choose **Save** to store the settings and the first frame height map. Choose **Render**, on the row under Save, to build the video that is sent to the Go. One video renders at a time. The status line shows the frame and how long is left. A second video waits. **Cancel Render** stops the one that is running or waiting. **Download Quilt** stays off while that render is running. If a new render is only waiting, download saves the last finished video as an MP4.
 
-Open **Send**, pick the Go, and choose **Sync Video**. That plays the clip now. **Sync Photo** on a video sends the current frame instead. **Video Size**, under those buttons, is the finished file. A playlist can mix photos and videos. See the [playlist notes](docs/playlists.md).
+**Save**, **Sync Photo**, and **Display Photo** are the first row. **Render**, **Sync Video**, and **Display Video** are the next row. Sync Photo and Display Photo use the current frame. Sync Video sends the mp4. Display Video puts that video on the device. Pick the Go under those rows. **Video Size**, under the downloads, is the finished file. A playlist can mix photos and videos. See the [playlist notes](docs/playlists.md).
 
 Video needs the ffmpeg image above. On the photo image, upload tells you that and still accepts the photos in the drop.
 
@@ -102,7 +102,7 @@ For a batch of new photos, pick a playlist under **Add Uploads To** before dropp
 
 ![Playlists. Saved lists, with New Playlist and Import Playlist.](screenshots/lkgs-playlists.jpg)
 
-For photos already in your library, open **Playlists**, choose **New Playlist**, then **Add Photos**. Drag the photos into the order you want. Pick your Go at the top of the playlist and choose **Play Playlist**. This sends only what's changed. Use **Sync Playlist** to resend the playlist. A file with a unique name that is already on the Go stays there. You can also play a playlist from the device page.
+For photos already in your library, open **Playlists**, choose **New Playlist**, then **Add Photos**. Drag the photos into the order you want. Pick your Go at the top of the playlist and choose **Play Playlist**. This sends only what's changed. Use **Sync Playlist** to resend the playlist. A file with a unique name that is already on the Go stays there. You can also play a playlist from the device page. **Play Playlist**, **Play Shuffle**, and **Sync Playlist** stay on the page until that send finishes. Refreshing the playlist keeps the status while the job is still running. The **Queue** on **Home** shows the same job.
 
 To move a playlist to another computer, choose **Download with Photos**, then **Import Playlist** on the other computer. **Download Playlist** saves a smaller JSON file for when the matching photos are already in the destination library. See the [playlist file format](docs/import-format.md) for what each export includes.
 

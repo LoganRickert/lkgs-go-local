@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.deps import get_settings, require_auth
-from app.models import Device, Job, Layer, Photo, PlaylistItem, stereo_values, utcnow
+from app.models import DepthRegion, Device, Job, Layer, Photo, PlaylistItem, stereo_values, utcnow
 from app.serialize import photo_out
 from app.services.fonts import known_font
 from app.services.hashing import sha256_bytes
@@ -64,6 +64,38 @@ class LayerIn(BaseModel):
     fit: str = ""
 
 
+class DepthRegionIn(BaseModel):
+    id: int | None = None
+    x: float = 0.25
+    y: float = 0.25
+    w: float = 0.5
+    h: float = 0.5
+    focus: float = 0.5
+    depth_scale: float = 75
+    depth_ease: float = 0
+    own_depth: bool = False
+    local_depth: bool = False
+
+
+class OwnDepthRegionIn(BaseModel):
+    x: float = 0
+    y: float = 0
+    w: float = 1
+    h: float = 1
+    own_depth: bool = False
+    local_depth: bool = False
+
+
+class OwnDepthIn(BaseModel):
+    time: float | None = None
+    fit_mode: str = "cover"
+    pan_x: float = 0
+    pan_y: float = 0
+    zoom: float = 1
+    view_roll: float = 0
+    regions: list[OwnDepthRegionIn] = []
+
+
 class PhotoIn(BaseModel):
     title: str | None = None
     description: str | None = None
@@ -98,6 +130,7 @@ class PhotoIn(BaseModel):
     stereo_pack: str | None = None
     stereo_eye: str | None = None
     layers: list[LayerIn] | None = None
+    depth_regions: list[DepthRegionIn] | None = None
     playlist_ids: list[int] | None = None
 
 
@@ -428,10 +461,20 @@ def update_photo(
     if body.layers is not None:
         ordered_layers = _replace_layers(photo, body.layers, settings)
         session.flush()
+    ordered_regions = None
+    if body.depth_regions is not None:
+        ordered_regions = _replace_depth_regions(photo, body.depth_regions)
+        session.flush()
     if body.keyframes is not None:
         from app.services.keyframes import replace_keyframes
 
-        replace_keyframes(session, photo, body.keyframes, ordered_layers if ordered_layers is not None else list(photo.layers))
+        replace_keyframes(
+            session,
+            photo,
+            body.keyframes,
+            ordered_layers if ordered_layers is not None else list(photo.layers),
+            ordered_regions if ordered_regions is not None else list(photo.depth_regions),
+        )
     if body.audio_gain_db is not None:
         photo.audio_gain_db = min(max(float(body.audio_gain_db), -60.0), 10.0)
     if body.playlist_ids is not None:
@@ -772,6 +815,68 @@ def _replace_layers(photo: Photo, layers: list[LayerIn], settings: Settings) -> 
     return ordered
 
 
+def _replace_depth_regions(photo: Photo, regions: list[DepthRegionIn]) -> list[DepthRegion]:
+    """Keep a region's id when the editor sends it back, so keyframes still point at it."""
+
+    from app.services.depth_regions import clamp_box
+
+    existing = {region.id: region for region in photo.depth_regions}
+    ordered: list[DepthRegion] = []
+    for index, region in enumerate(regions):
+        row = existing.get(region.id) if region.id else None
+        if row is None or row in ordered:
+            row = DepthRegion()
+            photo.depth_regions.append(row)
+        x, y, w, h = clamp_box(region.x, region.y, region.w, region.h)
+        row.sort_order = index
+        row.x = x
+        row.y = y
+        row.w = w
+        row.h = h
+        row.focus = min(max(float(region.focus), 0.0), 1.0)
+        row.depth_scale = max(float(region.depth_scale), 0.0)
+        row.depth_ease = min(max(float(region.depth_ease), 0.0), 1.0)
+        row.own_depth = bool(region.own_depth)
+        row.local_depth = bool(region.local_depth)
+        ordered.append(row)
+    for row in list(photo.depth_regions):
+        if row not in ordered:
+            photo.depth_regions.remove(row)
+    return ordered
+
+
+def _ensure_keyframe_still(session: Session, settings: Settings, photo: Photo, time: float, with_depth: bool = True) -> tuple[Path, Path]:
+    """The cached picture and whole-frame height map for one source time.
+
+    The picture is enough for the preview to move. Depth is estimated when a
+    caller asks for the height map and that file is not cached yet.
+    """
+
+    if not photo.source_path or not Path(photo.source_path).is_file():
+        raise HTTPException(status_code=404, detail="Video file is missing")
+    stamp = int(round(float(time) * 1000))
+    folder = photo_dir(settings, photo.id) / "keyframes"
+    folder.mkdir(parents=True, exist_ok=True)
+    image_path = folder / f"{stamp}.jpg"
+    depth_path = folder / f"{stamp}.png"
+    if not image_path.is_file():
+        from app.services.video import VideoError, extract_still
+
+        try:
+            extract_still(settings, Path(photo.source_path), image_path, float(time), int(photo.video_rotation or 0))
+        except VideoError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if with_depth and not depth_path.is_file():
+        from PIL import Image
+
+        from app.services.depth import load_upright_rgb
+        from app.services.jobs import _estimate_view
+
+        rgb, measured = _estimate_view(session, settings, photo, load_upright_rgb(str(image_path)), None)
+        Image.fromarray((measured * 255.0).clip(0, 255).astype("uint8"), mode="L").save(depth_path)
+    return image_path, depth_path
+
+
 @router.get("/{photo_id}/keyframe-still")
 def keyframe_still(
     photo_id: int,
@@ -789,31 +894,72 @@ def keyframe_still(
         raise HTTPException(status_code=400, detail="Part must be image or depth")
     if time < 0 or time != time:
         raise HTTPException(status_code=400, detail="Time must be zero or later")
-    if not photo.source_path or not Path(photo.source_path).is_file():
-        raise HTTPException(status_code=404, detail="Video file is missing")
-    stamp = int(round(float(time) * 1000))
-    folder = photo_dir(settings, photo.id) / "keyframes"
-    folder.mkdir(parents=True, exist_ok=True)
-    image_path = folder / f"{stamp}.jpg"
-    depth_path = folder / f"{stamp}.png"
-    if not image_path.is_file():
-        from app.services.video import VideoError, extract_still
+    image_path, depth_path = _ensure_keyframe_still(session, settings, photo, time, with_depth=part == "depth")
+    return FileResponse(image_path if part == "image" else depth_path)
 
-        try:
-            extract_still(settings, Path(photo.source_path), image_path, float(time), int(photo.video_rotation or 0))
-        except VideoError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if part == "image":
-        return FileResponse(image_path)
-    if not depth_path.is_file():
-        from PIL import Image
 
-        from app.services.depth import load_upright_rgb
-        from app.services.jobs import _estimate_view
+@router.post("/{photo_id}/own-depth")
+def own_depth_preview(
+    photo_id: int,
+    body: OwnDepthIn,
+    session: Session = Depends(require_auth),
+    settings: Settings = Depends(get_settings),
+):
+    """A height map with each Own Depth box estimated from only that box.
 
-        rgb, measured = _estimate_view(session, settings, photo, load_upright_rgb(str(image_path)), None)
-        Image.fromarray((measured * 255.0).clip(0, 255).astype("uint8"), mode="L").save(depth_path)
-    return FileResponse(depth_path)
+    The cached whole-frame map stays as it is. This answer is for the preview,
+    and it uses the framing and boxes in the request, including unsaved edits.
+    """
+
+    import io
+
+    import numpy as np
+    from PIL import Image
+    from types import SimpleNamespace
+
+    from app.services.depth import load_upright_rgb
+    from app.services.depth_regions import apply_local_depth, apply_own_depth
+
+    photo = _photo(session, photo_id)
+    if photo.media_type == "video":
+        moment = float(photo.clip_start or 0) if body.time is None else float(body.time)
+        if moment < 0 or moment != moment:
+            raise HTTPException(status_code=400, detail="Time must be zero or later")
+        image_path, depth_path = _ensure_keyframe_still(session, settings, photo, moment)
+    else:
+        image_path = Path(photo.portrait_path or photo.source_path or "")
+        depth_path = Path(photo.depth_path or "")
+        if not image_path.is_file() or not depth_path.is_file():
+            raise HTTPException(status_code=404, detail="Height map is not ready")
+    fit = body.fit_mode if body.fit_mode in {"cover", "width"} else (photo.fit_mode or "cover")
+    stand = SimpleNamespace(
+        fit_mode=fit,
+        pan_x=float(body.pan_x),
+        pan_y=float(body.pan_y),
+        zoom=float(body.zoom or 1),
+        view_roll=float(body.view_roll),
+        depth_source=getattr(photo, "depth_source", "") or "",
+        depth_regions=[
+            SimpleNamespace(
+                x=row.x,
+                y=row.y,
+                w=row.w,
+                h=row.h,
+                own_depth=bool(row.own_depth),
+                local_depth=bool(row.local_depth),
+            )
+            for row in body.regions
+            if row.own_depth or row.local_depth
+        ],
+    )
+    if not stand.depth_regions:
+        return FileResponse(depth_path, headers={"Cache-Control": "no-store"})
+    color = load_upright_rgb(str(image_path))
+    depth = np.asarray(Image.open(depth_path).convert("L"), np.float32) / 255.0
+    painted = apply_local_depth(apply_own_depth(color, depth, stand), stand)
+    buffer = io.BytesIO()
+    Image.fromarray((painted * 255.0).clip(0, 255).astype("uint8"), mode="L").save(buffer, format="PNG")
+    return Response(content=buffer.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
 @router.get("/{photo_id}/portrait")
@@ -872,6 +1018,16 @@ def download_height(photo_id: int, session: Session = Depends(require_auth)):
 def thumb(photo_id: int, session: Session = Depends(require_auth)):
     photo = _photo(session, photo_id)
     return _file(photo.thumb_path or photo.portrait_path)
+
+
+@router.get("/{photo_id}/original")
+def download_original(photo_id: int, session: Session = Depends(require_auth)):
+    photo = _photo(session, photo_id)
+    path = Path(photo.source_path or "")
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Original file is missing")
+    name = (photo.title or f"photo-{photo.id}").replace(" ", "-").replace('"', "").replace("/", "-")
+    return FileResponse(path, filename=f"{name}{path.suffix}")
 
 
 @router.get("/{photo_id}/quilt")

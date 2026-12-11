@@ -33,10 +33,26 @@ export type Layer = {
   localKey?: string;
 };
 
+export type DepthRegion = {
+  id?: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  focus: number;
+  depth_scale: number;
+  depth_ease: number;
+  own_depth?: boolean;
+  local_depth?: boolean;
+  sort_order?: number;
+  localKey?: string;
+};
+
 export type Keyframe = {
   time: number;
   framing: Record<string, number | string | boolean>;
   layers: Record<string, Record<string, number | string | boolean>>;
+  regions?: Record<string, Record<string, number>>;
 };
 
 export type Photo = {
@@ -93,6 +109,7 @@ export type Photo = {
   depth_url: string | null;
   thumb_url: string | null;
   layers: Layer[];
+  depth_regions: DepthRegion[];
   playlist_ids: number[];
   duplicate_of: number | null;
 };
@@ -265,6 +282,17 @@ export const api = {
   },
   photo: (id: number) => request<Photo>(`/api/photos/${id}`),
   savePhoto: (id: number, body: unknown) => request<Photo>(`/api/photos/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  ownDepth: async (id: number, body: unknown) => {
+    const response = await fetch(`/api/photos/${id}/own-depth`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (response.status === 401) throw new AuthError();
+    if (!response.ok) throw new Error(responseDetail(await response.text(), response.statusText));
+    return response.blob();
+  },
   uploadLayerImage: (id: number, file: File) => {
     const data = new FormData();
     data.append("file", file);

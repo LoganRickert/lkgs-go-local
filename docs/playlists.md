@@ -38,6 +38,8 @@ The player loads one deck. This server writes that deck to `/LKG/server.deck`. S
 
 `duration_ms` is how long the card stays on screen before the blend starts. `transition_duration_ms` is how long the blend lasts. A photo path is the filename. A Go quilt keeps `_qs11x6a0.56` in that name, for example `display_001_qs11x6a0.56.jpg`, because the player weaves only when `_qs11x6` is in the filename. The first photo in the playlist is `display_001`. `currentlyPlaying.json` points at `/LKG/server.deck`.
 
+Play Playlist, Play Shuffle, and Sync Playlist stay on the playlist page until that send finishes. The line shows which file is going out, and Cancel stops the job. Refreshing the page keeps that line while the job is still running. A long list can take longer than a few minutes. The Queue on Home shows the same job.
+
 Play Shuffle sends like Play Playlist, but the deck order is shuffled. Items that share a tag are spaced apart, the way a music player spaces one artist, instead of drawing a new photo for every slot. A playlist with no repeated tag is split into consecutive parts and those parts are spaced the same way. The display numbers stay in playlist order. `display_001` is still the first photo in the playlist, even when the deck plays it later.
 
 `type` for a still image is `Graphic`. A rendered video is `AudioVideo`, and its path is an mp4. A video card does not use the playlist hold. `duration_ms` is the length of the encoded file.

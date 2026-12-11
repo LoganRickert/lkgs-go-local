@@ -66,6 +66,8 @@ export function PlaylistPage() {
   const alive = useRef(true);
   const sizeToken = useRef(0);
   const cancelSend = useRef(false);
+  const resumeCancelling = useRef(false);
+  const [resume, setResume] = useState<{ jobId: number; message: string; sent: number; total: number } | null>(null);
   const setStatus = useStatus();
 
   useEffect(() => {
@@ -91,6 +93,47 @@ export function PlaylistPage() {
       setStorageState("failed");
     });
   }
+
+  useEffect(() => {
+    if (sending) return;
+    let cancel = false;
+    const look = () => {
+      api.jobs(true).then(async (jobs) => {
+        if (cancel) return;
+        const match = jobs.find((job) => job.playlist_id === id && job.kind === "publish" && (job.status === "queued" || job.status === "running"));
+        if (!match) {
+          resumeCancelling.current = false;
+          setResume(null);
+          return;
+        }
+        const job = await api.job(match.id);
+        if (cancel) return;
+        if (job.status === "failed" || job.error) {
+          resumeCancelling.current = false;
+          setResume(null);
+          setSendError(job.error || "The send failed");
+          return;
+        }
+        if (job.status !== "queued" && job.status !== "running") {
+          resumeCancelling.current = false;
+          setResume(null);
+          return;
+        }
+        setResume({
+          jobId: job.id,
+          message: resumeCancelling.current ? "Cancelling" : (job.message || "Sending"),
+          sent: job.sent_bytes ?? 0,
+          total: job.total_bytes ?? 0,
+        });
+      }).catch(() => undefined);
+    };
+    look();
+    const timer = window.setInterval(look, 1000);
+    return () => {
+      cancel = true;
+      window.clearInterval(timer);
+    };
+  }, [id, sending]);
 
   useEffect(() => {
     load();
@@ -232,24 +275,49 @@ export function PlaylistPage() {
               </span>
             </p>
             <div className="actions">
-              <button type="button" onClick={() => publishPlaylist("play")} disabled={sending !== ""}>Play Playlist</button>
-              <button type="button" onClick={() => publishPlaylist("shuffle")} disabled={sending !== ""}>Play Shuffle</button>
-              <button type="button" className="secondary" onClick={() => publishPlaylist("sync")} disabled={sending !== ""}>Sync Playlist</button>
+              <button type="button" onClick={() => publishPlaylist("play")} disabled={sending !== "" || resume !== null}>Play Playlist</button>
+              <button type="button" onClick={() => publishPlaylist("shuffle")} disabled={sending !== "" || resume !== null}>Play Shuffle</button>
+              <button type="button" className="secondary" onClick={() => publishPlaylist("sync")} disabled={sending !== "" || resume !== null}>Sync Playlist</button>
             </div>
-            {(sending || phase) && !sendError && (
+            {(sending || phase || resume) && !sendError && (
               <div className="working-stack">
                 <div className="working-row">
-                  <p className={sending ? "notice working" : "notice ok"} role="status">
-                    {sending && <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />}
-                    {phase}
+                  <p className={sending || resume ? "notice working" : "notice ok"} role="status">
+                    {(sending || resume) && <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />}
+                    {sending ? phase : resume ? resume.message : phase}
                   </p>
-                  {sending && (
-                    <button type="button" className="secondary" onClick={() => { cancelSend.current = true; setPhase("Cancelling"); setStatus("Cancelling"); }}>
+                  {(sending || resume) && (
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => {
+                        if (sending) {
+                          cancelSend.current = true;
+                          setPhase("Cancelling");
+                          setStatus("Cancelling");
+                          return;
+                        }
+                        if (!resume) return;
+                        resumeCancelling.current = true;
+                        setResume({ ...resume, message: "Cancelling" });
+                        setStatus("Cancelling");
+                        api.cancelJob(resume.jobId).catch((err: Error) => {
+                          resumeCancelling.current = false;
+                          setSendError(err.message);
+                          setStatus(err.message);
+                        });
+                      }}
+                    >
                       Cancel
                     </button>
                   )}
                 </div>
-                {sendProgress && <SendMeter sent={sendProgress.sent} total={sendProgress.total} />}
+                {(sendProgress || (resume && resume.total > 0)) && (
+                  <SendMeter
+                    sent={sendProgress?.sent ?? resume?.sent ?? 0}
+                    total={sendProgress?.total ?? resume?.total ?? 0}
+                  />
+                )}
               </div>
             )}
             {sendError && <p className="notice bad" role="alert">{sendError}</p>}
@@ -266,7 +334,7 @@ export function PlaylistPage() {
         </div>
       </section>
       <div className="actions delete-row">
-        <button type="button" className="danger" onClick={() => deleteDialog.current?.showModal()} disabled={sending !== ""}>
+        <button type="button" className="danger" onClick={() => deleteDialog.current?.showModal()} disabled={sending !== "" || resume !== null}>
           Delete Playlist
         </button>
       </div>

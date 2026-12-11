@@ -44,7 +44,7 @@ Download Playlist saves `<playlist name>.json`. Download with Photos saves a zip
 
 `duration_ms` and `transition` on an item are optional overrides. Null means the playlist default.
 
-`settings_hash` is the sha256 of the canonical settings JSON: the source hash, media type, framing, focus, adjustments, depth scale, output format, clip start, clip end, video rotation, and enabled layers. Rounding is to 4 decimal places, except the clip times, which use 3. Keys are sorted, and separators have no extra space. A change to any of those fields is a different quilt.
+`settings_hash` is the sha256 of the canonical settings JSON: the source hash, media type, framing, focus, adjustments, depth scale, output format, clip start, clip end, video rotation, enabled layers, and depth regions when any are set. Rounding is to 4 decimal places, except the clip times, which use 3. Keys are sorted, and separators have no extra space. A change to any of those fields is a different quilt.
 
 `media_type` is `photo`, `video`, or `quilt`.
 

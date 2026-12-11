@@ -102,6 +102,11 @@ class Photo(Base):
         cascade="all, delete-orphan",
         order_by="Keyframe.time_ms",
     )
+    depth_regions: Mapped[list["DepthRegion"]] = relationship(
+        back_populates="photo",
+        cascade="all, delete-orphan",
+        order_by="DepthRegion.sort_order",
+    )
 
 
 def stereo_values(pack: str | None, eye: str | None) -> tuple[str, str]:
@@ -149,6 +154,30 @@ class Layer(Base):
     photo: Mapped[Photo] = relationship(back_populates="layers")
 
 
+class DepthRegion(Base):
+    """A rectangle that overrides focus, depth, and depth ease. Later rows win overlaps.
+
+    The full frame is not a row. It is the photo's own focus, depth scale, and depth ease.
+    """
+
+    __tablename__ = "depth_regions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    photo_id: Mapped[int] = mapped_column(ForeignKey("photos.id", ondelete="CASCADE"), index=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    x: Mapped[float] = mapped_column(Float, default=0.25)
+    y: Mapped[float] = mapped_column(Float, default=0.25)
+    w: Mapped[float] = mapped_column(Float, default=0.5)
+    h: Mapped[float] = mapped_column(Float, default=0.5)
+    focus: Mapped[float] = mapped_column(Float, default=0.5)
+    depth_scale: Mapped[float] = mapped_column(Float, default=75.0)
+    depth_ease: Mapped[float] = mapped_column(Float, default=0.0)
+    own_depth: Mapped[bool] = mapped_column(Boolean, default=False)
+    local_depth: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    photo: Mapped[Photo] = relationship(back_populates="depth_regions")
+
+
 class Keyframe(Base):
     """One edited step on a video. Time is seconds from the start of the source file."""
 
@@ -161,6 +190,7 @@ class Keyframe(Base):
     time: Mapped[float] = mapped_column(Float, default=0.0)
     framing_json: Mapped[str] = mapped_column(Text, default="{}")
     layers_json: Mapped[str] = mapped_column(Text, default="{}")
+    regions_json: Mapped[str] = mapped_column(Text, default="{}")
 
     photo: Mapped[Photo] = relationship(back_populates="keyframes")
 

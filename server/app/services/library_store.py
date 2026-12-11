@@ -193,6 +193,12 @@ def turn_layers(photo: Photo, direction: str) -> None:
         else:
             layer.x, layer.y, layer.w, layer.h = y, 1.0 - (x + w), h, w
             layer.rotation = (float(layer.rotation) - 90.0) % 360.0
+    for region in list(getattr(photo, "depth_regions", []) or []):
+        x, y, w, h = float(region.x), float(region.y), float(region.w), float(region.h)
+        if clockwise:
+            region.x, region.y, region.w, region.h = 1.0 - (y + h), x, h, w
+        else:
+            region.x, region.y, region.w, region.h = y, 1.0 - (x + w), h, w
 
 
 def refresh_display(photo: Photo) -> None:

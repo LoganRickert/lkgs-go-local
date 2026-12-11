@@ -1,10 +1,11 @@
-import { Box, Clapperboard, Download, Image as ImageIcon, Loader2, Maximize, Monitor, MoveHorizontal, RotateCcw, RotateCw, Save } from "lucide-react";
+import { Box, ChevronsDown, ChevronsUp, Clapperboard, Crop, Download, File, FileText, Film, Image as ImageIcon, Layers, Loader2, Maximize, Monitor, MoveHorizontal, RotateCcw, RotateCw, Save, SlidersHorizontal, Upload, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { api, type Layer, type Photo, type Playlist } from "../api";
+import { api, type DepthRegion, type Layer, type Photo, type Playlist } from "../api";
 import type { Grade } from "../grade";
 import { stereoEye, widthZoomFactor } from "../frame";
 import { isVr180, vrScreenZoom } from "../project";
+import { DepthLayerCard } from "../components/DepthLayerCard";
 import { DepthView } from "../components/DepthView";
 import { KeyframeApply } from "../components/KeyframeApply";
 import { EditorHelp, PanelHeading, type EditorSection } from "../components/SectionHelp";
@@ -12,7 +13,7 @@ import { SendMeter } from "../components/SendMeter";
 import { GoCanvas } from "../components/GoCanvas";
 import { LayerCard } from "../components/LayerCard";
 import { SecondsInput, WholeNumberInput } from "../components/SecondsInput";
-import { applyChecked, clearFraming, clearLayer, dropKeyframe, fieldsFor, framingSet, keyframesForSave, layerKey, layerSet, overlayKeyframe, writeFraming, writeLayer } from "../keyframes";
+import { applyChecked, clearFraming, clearLayer, clearRegion, dropKeyframe, fieldsFor, framingSet, keyframesForSave, layerKey, layerSet, nearestStop, overlayKeyframe, REGION_FIELDS, regionKey, regionSet, writeFraming, writeLayer, writeRegion } from "../keyframes";
 import { placedImageBox } from "../layerDraw";
 import { useStatus } from "../status";
 
@@ -38,13 +39,6 @@ function videoWaitText(
   if (frame) return `Waiting. ${frame}`;
   if (line) return `Waiting, ${line}`;
   return "Waiting to Render";
-}
-
-function startKeyframeIndex(start: number, interval: number, duration: number): number {
-  const step = Math.min(3600, Math.max(0.1, interval || 1));
-  let index = Math.max(0, Math.floor(Math.max(0, start) / step));
-  if (duration > 0) index = Math.min(index, Math.floor(duration / step));
-  return index;
 }
 
 function defaultFrameSkip(fps: number): number {
@@ -100,13 +94,18 @@ export function EditorPage() {
   const [deviceId, setDeviceId] = useState(0);
   const [image, setImage] = useState<HTMLImageElement | null>(null);
   const [depth, setDepth] = useState<HTMLImageElement | null>(null);
+  const [ownBusy, setOwnBusy] = useState(false);
   const [show3d, setShow3d] = useState(false);
   const [help, setHelp] = useState<EditorSection | null>(null);
-  const [keyframeIndex, setKeyframeIndex] = useState(0);
+  const [viewTime, setViewTime] = useState<number | null>(null);
   const [applyOpen, setApplyOpen] = useState(false);
+  const [intervalDraft, setIntervalDraft] = useState<string | null>(null);
+  const [openDepthKeys, setOpenDepthKeys] = useState<ReadonlySet<string>>(() => new Set());
   const keyframePhoto = useRef(0);
+  const portraitTime = useRef<number | null>(null);
   const [showFocus, setShowFocus] = useState(true);
   const [activeLayer, setActiveLayer] = useState<number | null>(null);
+  const [activeDepth, setActiveDepth] = useState<number | null>(null);
   const [addingImage, setAddingImage] = useState(false);
   const imageFileRef = useRef<HTMLInputElement>(null);
   const [error, setError] = useState("");
@@ -116,7 +115,16 @@ export function EditorPage() {
   const [playlistDraft, setPlaylistDraft] = useState<number[]>([]);
   const [playlistSaving, setPlaylistSaving] = useState(false);
   const [playlistError, setPlaylistError] = useState("");
-  const [sendOpen, setSendOpen] = useState(false);
+  const [sheet, setSheet] = useState<EditorSection | null>(null);
+  const [sheetFull, setSheetFull] = useState(false);
+  const [openSections, setOpenSections] = useState<Record<EditorSection, boolean>>({
+    output: true,
+    keyframes: false,
+    picture: false,
+    details: false,
+    adjustments: false,
+    layers: false,
+  });
   const [videoBytes, setVideoBytes] = useState<number | null>(null);
   const [videoFps, setVideoFps] = useState<number | null>(null);
   const [phase, setPhase] = useState("");
@@ -132,7 +140,7 @@ export function EditorPage() {
   const setStatus = useStatus();
 
   useEffect(() => {
-    if (!sendOpen || !photo || photo.media_type !== "video") {
+    if (!photo || photo.media_type !== "video") {
       setVideoBytes(null);
       return;
     }
@@ -157,7 +165,7 @@ export function EditorPage() {
     return () => {
       alive = false;
     };
-  }, [sendOpen, photo?.media_type, photo?.has_quilt, photo?.video_status, id]);
+  }, [photo?.media_type, photo?.has_quilt, photo?.video_status, id]);
 
   useEffect(() => {
     api.photo(id).then(setPhoto).catch((err: Error) => setError(err.message));
@@ -259,28 +267,68 @@ export function EditorPage() {
     if (!photo || photo.media_type !== "video") return;
     if (keyframePhoto.current === photo.id) return;
     keyframePhoto.current = photo.id;
-    const step = photo.keyframe_interval > 0 ? photo.keyframe_interval : 1;
-    setKeyframeIndex(Math.max(0, Math.floor((photo.clip_start || 0) / step)));
+    portraitTime.current = Math.max(0, photo.clip_start || 0);
+    setViewTime(null);
   }, [photo]);
 
   const keyOn = photo?.media_type === "video" && photo.keyframes_enabled === true;
   const keyInterval = Math.min(3600, Math.max(0.1, photo?.keyframe_interval || 1));
-  const stepTime = Math.max(0, keyframeIndex) * keyInterval;
+  const fps = Math.max(1, videoFps ?? 24);
   const clipStart = Math.max(0, photo?.clip_start ?? 0);
+  const stepTime = Math.max(0, viewTime ?? clipStart);
+  const frameIndex = Math.max(0, Math.round(stepTime * fps));
   const sourceDuration = Math.max(0, photo?.source_duration ?? 0);
   const clipEndField = photo?.clip_end ?? 0;
   const clipEnd = clipEndField > clipStart
     ? (sourceDuration > 0 ? Math.min(clipEndField, sourceDuration) : clipEndField)
     : (sourceDuration > clipStart ? sourceDuration : clipStart);
+  const frameCap = Math.max(0, Math.floor(clipEnd * fps + 1e-6));
+  const keyTimes = photo?.keyframes?.map((row) => row.time) ?? [];
+  const previousStop = nearestStop(stepTime, -1, keyInterval, keyTimes, clipStart, clipEnd);
+  const nextStop = nearestStop(stepTime, 1, keyInterval, keyTimes, clipStart, clipEnd);
   const shown = useMemo(() => (photo && keyOn ? overlayKeyframe(photo, stepTime) : photo), [photo, keyOn, stepTime]);
+  const ownDepthKey = useMemo(() => {
+    if (!shown) return "";
+    const rows = (shown.depth_regions ?? []).filter((region) => region.own_depth || region.local_depth);
+    if (!rows.length) return "";
+    const boxes = rows
+      .map((region) =>
+        [
+          region.x,
+          region.y,
+          region.w,
+          region.h,
+          region.own_depth ? 1 : 0,
+          region.local_depth ? 1 : 0,
+        ]
+          .map((value) => Number(value).toFixed(4))
+          .join(","),
+      )
+      .join(";");
+    return [
+      shown.id,
+      shown.media_type === "video" ? stepTime.toFixed(4) : "",
+      shown.fit_mode,
+      Number(shown.pan_x).toFixed(4),
+      Number(shown.pan_y).toFixed(4),
+      Number(shown.zoom).toFixed(4),
+      Number(shown.view_roll ?? 0).toFixed(2),
+      boxes,
+    ].join("|");
+  }, [shown, keyOn, stepTime]);
+
+  function openFrame(frame: number) {
+    const next = Math.min(Math.max(0, Math.round(frame)), frameCap);
+    setViewTime(next / fps);
+  }
 
   useEffect(() => {
-    if (!photo?.portrait_url || keyOn) return;
+    if (!photo?.portrait_url || keyOn || photo.media_type === "video") return;
     let cancel = false;
     loadImage(photo.portrait_url).then((img) => {
       if (!cancel) setImage(img);
     }).catch(() => undefined);
-    if (photo.depth_url) {
+    if (!ownDepthKey && photo.depth_url) {
       loadImage(photo.depth_url).then((img) => {
         if (!cancel) setDepth(img);
       }).catch(() => undefined);
@@ -288,18 +336,36 @@ export function EditorPage() {
     return () => {
       cancel = true;
     };
-  }, [photo?.portrait_url, photo?.depth_url, keyOn]);
+  }, [photo?.portrait_url, photo?.depth_url, keyOn, ownDepthKey]);
 
   useEffect(() => {
-    if (!photo || !keyOn) return;
+    if (!photo || photo.media_type !== "video") return;
     let cancel = false;
+    const origin = portraitTime.current;
+    const atSavedStart = !keyOn && origin !== null && Math.abs(stepTime - origin) < 0.0005;
+    if (atSavedStart) {
+      if (photo.portrait_url) {
+        loadImage(photo.portrait_url).then((img) => {
+          if (!cancel) setImage(img);
+        }).catch(() => undefined);
+      }
+      if (!ownDepthKey && photo.depth_url) {
+        loadImage(photo.depth_url).then((img) => {
+          if (!cancel) setDepth(img);
+        }).catch(() => undefined);
+      }
+      return () => {
+        cancel = true;
+      };
+    }
     const imageUrl = `/api/photos/${photo.id}/keyframe-still?time=${encodeURIComponent(stepTime)}&part=image`;
     const depthUrl = `/api/photos/${photo.id}/keyframe-still?time=${encodeURIComponent(stepTime)}&part=depth`;
-    setDepth(null);
+    if (!ownDepthKey) setDepth(null);
     loadImage(imageUrl)
       .then((img) => {
         if (cancel) return null;
         setImage(img);
+        if (ownDepthKey) return null;
         return loadImage(depthUrl);
       })
       .then((img) => {
@@ -309,7 +375,52 @@ export function EditorPage() {
     return () => {
       cancel = true;
     };
-  }, [photo?.id, keyOn, stepTime]);
+  }, [photo?.id, photo?.portrait_url, photo?.depth_url, keyOn, stepTime, ownDepthKey]);
+
+  useEffect(() => {
+    if (!ownDepthKey || !shown) {
+      setOwnBusy(false);
+      return;
+    }
+    let cancel = false;
+    const rows = (shown.depth_regions ?? [])
+      .filter((region) => region.own_depth || region.local_depth)
+      .map((region) => ({
+        x: region.x,
+        y: region.y,
+        w: region.w,
+        h: region.h,
+        own_depth: Boolean(region.own_depth),
+        local_depth: Boolean(region.local_depth),
+      }));
+    if (rows.some((region) => region.own_depth)) setOwnBusy(true);
+    const timer = window.setTimeout(() => {
+      api
+        .ownDepth(shown.id, {
+          time: shown.media_type === "video" ? stepTime : null,
+          fit_mode: shown.fit_mode,
+          pan_x: shown.pan_x,
+          pan_y: shown.pan_y,
+          zoom: shown.zoom,
+          view_roll: shown.view_roll ?? 0,
+          regions: rows,
+        })
+        .then(blobImage)
+        .then((img) => {
+          if (!cancel) setDepth(img);
+        })
+        .catch((err: Error) => {
+          if (!cancel) setError(err.message || "Depth failed");
+        })
+        .finally(() => {
+          if (!cancel) setOwnBusy(false);
+        });
+    }, 400);
+    return () => {
+      cancel = true;
+      window.clearTimeout(timer);
+    };
+  }, [ownDepthKey]);
 
   useEffect(() => {
     if (photo?.media_type !== "video" || (photo.source_duration ?? 0) > 0) return;
@@ -410,11 +521,22 @@ export function EditorPage() {
     if (!photo) return;
     const framing: Record<string, number | string | boolean> = {};
     const layers: Record<string, Record<string, number | string | boolean>> = {};
+    const regions: Record<string, Record<string, number>> = {};
     for (const id of checked) {
       if (id.startsWith("framing:")) {
         const name = id.slice("framing:".length) as keyof Photo;
         const value = frame[name];
         if (typeof value === "number" || typeof value === "string" || typeof value === "boolean") framing[name] = value;
+        continue;
+      }
+      const regionMatch = /^region:(.+):([^:]+)$/.exec(id);
+      if (regionMatch) {
+        const key = regionMatch[1];
+        const name = regionMatch[2];
+        const index = (photo.depth_regions ?? []).findIndex((region, item) => regionKey(region, item) === key);
+        const source = frame.depth_regions?.[index];
+        const value = source?.[name as keyof DepthRegion];
+        if (typeof value === "number") regions[key] = { ...(regions[key] ?? {}), [name]: value };
         continue;
       }
       const match = /^layer:(.+):([^:]+)$/.exec(id);
@@ -429,7 +551,7 @@ export function EditorPage() {
         layers[key] = { ...(layers[key] ?? {}), [name]: value };
       }
     }
-    setPhoto({ ...photo, keyframes: applyChecked(photo.keyframes ?? [], stepTime, { framing, layers }, direction) });
+    setPhoto({ ...photo, keyframes: applyChecked(photo.keyframes ?? [], stepTime, { framing, layers, regions }, direction) });
     setApplyOpen(false);
   }
 
@@ -839,8 +961,26 @@ export function EditorPage() {
     }
   }
 
+  const sections: { id: EditorSection; label: string; icon: typeof Monitor }[] = [
+    { id: "output", label: "Output", icon: Monitor },
+    ...(photo.media_type === "video" && !uploadedQuilt ? [{ id: "keyframes" as const, label: "Keyframes", icon: Film }] : []),
+    ...(!uploadedQuilt ? [{ id: "picture" as const, label: "Picture", icon: Crop }] : []),
+    { id: "details", label: "Details", icon: FileText },
+    ...(!uploadedQuilt ? [{ id: "adjustments" as const, label: "Adjustments", icon: SlidersHorizontal }, { id: "layers" as const, label: "Layers", icon: Layers }] : []),
+  ];
+
+  function pickSheet(next: EditorSection) {
+    if (sheet === next) {
+      setSheet(null);
+      setSheetFull(false);
+      return;
+    }
+    setSheet(next);
+  }
+
   return (
     <>
+      <h1 className="sr-only">Edit Photo</h1>
       <div className="editor">
         {uploadedQuilt ? (
           <div className="editor-stage">
@@ -869,6 +1009,7 @@ export function EditorPage() {
                 viewRoll={frame.view_roll ?? 0}
                 grade={photoGrade(photo)}
                 layers={frame.layers}
+                depthRegions={frame.depth_regions ?? []}
               />
             ) : (
               <GoCanvas
@@ -886,7 +1027,10 @@ export function EditorPage() {
                 viewRoll={frame.view_roll ?? 0}
                 layers={frame.layers}
                 activeLayer={activeLayer}
+                depthRegions={frame.depth_regions ?? []}
+                activeDepth={activeDepth}
                 onLayerChange={updateLayer}
+                onDepthChange={updateDepth}
                 onPan={(pan_x, pan_y) => editFraming({ pan_x, pan_y })}
               />
             )}
@@ -914,18 +1058,22 @@ export function EditorPage() {
               <button
                 type="button"
                 className="secondary"
-                title="Show the previous keyframe."
-                disabled={stepTime <= clipStart + 0.0005}
-                onClick={() => setKeyframeIndex((current) => Math.max(0, current - 1))}
+                title="Move back one interval, or to the previous keyframe if that is closer."
+                disabled={previousStop === null}
+                onClick={() => {
+                  if (previousStop !== null) setViewTime(previousStop);
+                }}
               >
                 Left Frame
               </button>
               <button
                 type="button"
                 className="secondary"
-                title="Show the next keyframe."
-                disabled={stepTime + keyInterval > clipEnd + 0.0005}
-                onClick={() => setKeyframeIndex((current) => current + 1)}
+                title="Move forward one interval, or to the next keyframe if that is closer."
+                disabled={nextStop === null}
+                onClick={() => {
+                  if (nextStop !== null) setViewTime(nextStop);
+                }}
               >
                 Right Frame
               </button>
@@ -933,144 +1081,35 @@ export function EditorPage() {
           )}
         </div>
         )}
-        <div className="page-stack">
-          <h1 className="editor-heading">{photo.title || "Edit Photo"}</h1>
-          <section className="panel" aria-labelledby="output-heading">
-            <PanelHeading id="output-heading" title="Output" onHelp={() => setHelp("output")} />
-            <div className="page-stack">
-              <div className="actions">
-                <button
-                  type="button"
-                  title={
-                    photo.media_type === "video"
-                      ? "Save these settings and the first frame height map."
-                      : uploadedQuilt
-                        ? "Save the library details. The quilt file stays as it was uploaded."
-                        : "Save this photo and build the quilt."
-                  }
-                  onClick={onSave}
-                  disabled={busy !== ""}
-                  aria-busy={busy === "save"}
-                >
-                  <Save size={18} strokeWidth={1.75} aria-hidden="true" />
-                  Save
-                </button>
-                {photo.media_type === "video" && (
-                  <button
-                    type="button"
-                    title="Render the video for the selected device. A valid calibration on that device is baked into the frames."
-                    onClick={onRender}
-                    disabled={busy !== ""}
-                    aria-busy={busy === "render"}
-                  >
-                    <Clapperboard size={18} strokeWidth={1.75} aria-hidden="true" />
-                    Render
-                  </button>
-                )}
-                {photo.media_type === "video" && (renderPhase === "running" || (photo.video_status === "rendering" && renderPhase !== "queued") || !photo.has_quilt) ? (
-                  <button
-                    type="button"
-                    className="secondary icon-button pin-end"
-                    disabled
-                    title={photo.has_quilt ? "Download is available when this render is waiting or finished." : "Render the video before downloading it."}
-                    aria-label="Download Video"
-                  >
-                    <Download size={18} strokeWidth={1.75} aria-hidden="true" />
-                  </button>
-                ) : (
-                  <a
-                    className="button secondary icon-button pin-end"
-                    href={`/api/photos/${id}/quilt`}
-                    title={photo.media_type === "video" ? "Download the last finished video." : "Download the quilt image. A custom sidecar is included in a zip."}
-                    aria-label={photo.media_type === "video" ? "Download Video" : "Download Quilt"}
-                  >
-                    <Download size={18} strokeWidth={1.75} aria-hidden="true" />
-                  </a>
-                )}
-                {devices.length > 0 && (
-                  <button
-                    type="button"
-                    className="secondary"
-                    title={sendOpen ? "Hide the device send controls." : "Show the device send controls."}
-                    aria-expanded={sendOpen}
-                    aria-controls="output-send"
-                    onClick={() => setSendOpen((open) => !open)}
-                  >
-                    <Monitor size={18} strokeWidth={1.75} aria-hidden="true" />
-                    Send
-                  </button>
-                )}
-              </div>
-              {sendOpen && devices.length > 0 && (
-                <div className="fields" id="output-send">
-                  <label>
-                    Device
-                    <select title="Device that receives this photo." value={deviceId} onChange={(event) => setDeviceId(Number(event.target.value))} disabled={busy !== ""}>
-                      {devices.map((device) => (
-                        <option key={device.id} value={device.id}>{device.label}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <div className="actions">
-                    {photo.media_type === "video" && (
-                      <button
-                        type="button"
-                        className="secondary"
-                        title="Sync this frame to the device now."
-                        onClick={() => void onDisplayFrame()}
-                        disabled={busy !== "" || resumeSend !== null || photo.depth_status !== "done"}
-                        aria-busy={busy === "display" || resumeSend !== null}
-                      >
-                        Sync Photo
-                      </button>
-                    )}
-                    <button type="button" title={photo.media_type === "video" ? "Sync this video to the device now." : "Sync this photo to the device now."} onClick={() => void onDisplay()} disabled={busy !== "" || resumeSend !== null} aria-busy={busy === "display" || resumeSend !== null}>
-                      {photo.media_type === "video" ? "Sync Video" : "Sync Photo"}
-                    </button>
-                    {photo.media_type === "video" ? (
-                      <>
-                        <button
-                          type="button"
-                          className="secondary"
-                          title="Upload a new deck that plays this frame. The image and currentlyPlaying.json are not uploaded."
-                          onClick={() => void onDisplayFrame(true)}
-                          disabled={busy !== "" || resumeSend !== null || photo.depth_status !== "done"}
-                          aria-busy={busy === "display" || resumeSend !== null}
-                        >
-                          Sync Playlist Photo
-                        </button>
-                        <button
-                          type="button"
-                          className="secondary"
-                          title="Upload a new deck that plays this video. The video and currentlyPlaying.json are not uploaded."
-                          onClick={() => void onDisplay(true)}
-                          disabled={busy !== "" || resumeSend !== null}
-                          aria-busy={busy === "display" || resumeSend !== null}
-                        >
-                          Sync Playlist Video
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        className="secondary"
-                        title="Upload a new deck that plays this photo. The photo and currentlyPlaying.json are not uploaded."
-                        onClick={() => void onDisplay(true)}
-                        disabled={busy !== "" || resumeSend !== null}
-                        aria-busy={busy === "display" || resumeSend !== null}
-                      >
-                        Sync Playlist
-                      </button>
-                    )}
-                  </div>
-                  {photo.media_type === "video" && (
-                    <p className="label-row">
-                      <span>Video Size</span>
-                      <span className="muted">{videoBytes === null ? "Checking" : videoBytes > 0 ? fileSize(videoBytes) : "No video yet"}</span>
-                    </p>
-                  )}
-                </div>
-              )}
+        <div className={`editor-tools${sheet ? " tray-open" : ""}${sheet && sheetFull ? " tray-full" : ""}`}>
+          <div className="editor-sheet" id="editor-sheet">
+            <div className="editor-sheet-bar">
+              <button
+                type="button"
+                className="secondary"
+                title={sheetFull ? "Return this tray to a short height." : "Make this tray fill the screen above the section bar."}
+                onClick={() => setSheetFull((full) => !full)}
+              >
+                {sheetFull ? <ChevronsDown size={18} strokeWidth={1.75} aria-hidden="true" /> : <ChevronsUp size={18} strokeWidth={1.75} aria-hidden="true" />}
+                {sheetFull ? "Collapse" : "Expand"}
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                title="Hide this tray."
+                onClick={() => {
+                  setSheet(null);
+                  setSheetFull(false);
+                }}
+              >
+                <X size={18} strokeWidth={1.75} aria-hidden="true" />
+                Close
+              </button>
+            </div>
+            <div className="page-stack" data-sheet={sheet ?? ""}>
+          <section id="output-section" className={openSections.output ? "panel" : "panel collapsed"} data-section="output" aria-labelledby="output-heading">
+            <PanelHeading id="output-heading" title="Output" open={openSections.output} onToggle={() => setOpenSections((current) => ({ ...current, output: !current.output }))} onHelp={() => setHelp("output")} />
+            <div className="output-block">
               {(busy === "save" || busy === "render" || busy === "display" || busy === "rotate" || busy === "depth") && phase && (
                 <div className="working-stack">
                   <div className="working-row">
@@ -1118,31 +1157,180 @@ export function EditorPage() {
                   </button>
                 </div>
               )}
+              <div className="output-bar" role="group" aria-label="Save and Send">
+                <button
+                  type="button"
+                  title={
+                    photo.media_type === "video"
+                      ? "Save these settings and the first frame height map."
+                      : uploadedQuilt
+                        ? "Save the library details. The quilt file stays as it was uploaded."
+                        : "Save this photo and build the quilt."
+                  }
+                  onClick={onSave}
+                  disabled={busy !== ""}
+                  aria-busy={busy === "save"}
+                >
+                  {busy === "save" ? <Loader2 className="spin" size={20} strokeWidth={1.75} aria-hidden="true" /> : <Save size={20} strokeWidth={1.75} aria-hidden="true" />}
+                  Save
+                </button>
+                {photo.media_type === "video" ? (
+                  <>
+                    <button
+                      type="button"
+                      title="Sync this frame to the device now."
+                      onClick={() => void onDisplayFrame()}
+                      disabled={busy !== "" || resumeSend !== null || devices.length === 0 || photo.depth_status !== "done"}
+                      aria-busy={busy === "display" || resumeSend !== null}
+                    >
+                      <ImageIcon size={20} strokeWidth={1.75} aria-hidden="true" />
+                      Sync Photo
+                    </button>
+                    <button
+                      type="button"
+                      title="Upload a new deck that plays this frame. The image and currentlyPlaying.json are not uploaded."
+                      onClick={() => void onDisplayFrame(true)}
+                      disabled={busy !== "" || resumeSend !== null || devices.length === 0 || photo.depth_status !== "done"}
+                      aria-busy={busy === "display" || resumeSend !== null}
+                    >
+                      <Monitor size={20} strokeWidth={1.75} aria-hidden="true" />
+                      Display Photo
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      title="Sync this photo to the device now."
+                      onClick={() => void onDisplay()}
+                      disabled={busy !== "" || resumeSend !== null || devices.length === 0}
+                      aria-busy={busy === "display" || resumeSend !== null}
+                    >
+                      <Upload size={20} strokeWidth={1.75} aria-hidden="true" />
+                      Sync
+                    </button>
+                    <button
+                      type="button"
+                      title="Upload a new deck that plays this photo. The photo and currentlyPlaying.json are not uploaded."
+                      onClick={() => void onDisplay(true)}
+                      disabled={busy !== "" || resumeSend !== null || devices.length === 0}
+                      aria-busy={busy === "display" || resumeSend !== null}
+                    >
+                      <Monitor size={20} strokeWidth={1.75} aria-hidden="true" />
+                      Display
+                    </button>
+                  </>
+                )}
+              </div>
               {photo.media_type === "video" && (
-                <div className="spread output-times">
-                  <p className="muted">Saved {whenText(photo.saved_at)}</p>
-                  <p className="muted">Rendered {whenText(photo.rendered_at)}</p>
+                <div className="output-bar" role="group" aria-label="Render and Video">
+                  <button
+                    type="button"
+                    title="Render the video for the selected device. A valid calibration on that device is baked into the frames."
+                    onClick={onRender}
+                    disabled={busy !== ""}
+                    aria-busy={busy === "render"}
+                  >
+                    {busy === "render" ? <Loader2 className="spin" size={20} strokeWidth={1.75} aria-hidden="true" /> : <Clapperboard size={20} strokeWidth={1.75} aria-hidden="true" />}
+                    Render
+                  </button>
+                  <button
+                    type="button"
+                    title="Sync this video to the device now."
+                    onClick={() => void onDisplay()}
+                    disabled={busy !== "" || resumeSend !== null || devices.length === 0}
+                    aria-busy={busy === "display" || resumeSend !== null}
+                  >
+                    <Upload size={20} strokeWidth={1.75} aria-hidden="true" />
+                    Sync Video
+                  </button>
+                  <button
+                    type="button"
+                    title="Upload a new deck that plays this video. The video and currentlyPlaying.json are not uploaded."
+                    onClick={() => void onDisplay(true)}
+                    disabled={busy !== "" || resumeSend !== null || devices.length === 0}
+                    aria-busy={busy === "display" || resumeSend !== null}
+                  >
+                    <Monitor size={20} strokeWidth={1.75} aria-hidden="true" />
+                    Display Video
+                  </button>
                 </div>
               )}
+              <label>
+                Device
+                <select title="Device that receives this photo." value={deviceId} onChange={(event) => setDeviceId(Number(event.target.value))} disabled={busy !== "" || devices.length === 0}>
+                  {devices.map((device) => (
+                    <option key={device.id} value={device.id}>{device.label}</option>
+                  ))}
+                </select>
+              </label>
+              <div className="output-bar two" role="group" aria-label="Downloads">
+                <a className="button" href={`/api/photos/${id}/original`} title="Download the original file.">
+                  <File size={20} strokeWidth={1.75} aria-hidden="true" />
+                  Download Original
+                </a>
+                {photo.media_type === "video" && (renderPhase === "running" || (photo.video_status === "rendering" && renderPhase !== "queued") || !photo.has_quilt) ? (
+                  <button
+                    type="button"
+                    disabled
+                    title={photo.has_quilt ? "Download is available when this render is waiting or finished." : "Render the video before downloading it."}
+                  >
+                    <Download size={20} strokeWidth={1.75} aria-hidden="true" />
+                    Download Quilt
+                  </button>
+                ) : !photo.has_quilt ? (
+                  <button type="button" disabled title="Save the photo before downloading the quilt.">
+                    <Download size={20} strokeWidth={1.75} aria-hidden="true" />
+                    Download Quilt
+                  </button>
+                ) : (
+                  <a
+                    className="button"
+                    href={`/api/photos/${id}/quilt`}
+                    title={photo.media_type === "video" ? "Download the last finished video." : "Download the quilt image. A custom sidecar is included in a zip."}
+                  >
+                    <Download size={20} strokeWidth={1.75} aria-hidden="true" />
+                    Download Quilt
+                  </a>
+                )}
+              </div>
+              <div className="output-meta">
+                <p className="label-row">
+                  <span>Saved</span>
+                  <span className="muted">{whenText(photo.saved_at)}</span>
+                </p>
+                {photo.media_type === "video" && (
+                  <p className="label-row">
+                    <span>Rendered</span>
+                    <span className="muted">{whenText(photo.rendered_at)}</span>
+                  </p>
+                )}
+                {photo.media_type === "video" && (
+                  <p className="label-row">
+                    <span>Video Size</span>
+                    <span className="muted">{videoBytes === null ? "Checking" : videoBytes > 0 ? fileSize(videoBytes) : "No video yet"}</span>
+                  </p>
+                )}
+              </div>
             </div>
           </section>
           {waiting && (
-            <p className={photo.depth_status === "failed" ? "notice bad" : "notice"}>
+            <p data-section="output" className={photo.depth_status === "failed" ? "notice bad" : "notice"}>
               {photo.depth_status === "failed" ? "Depth Failed" : photo.media_type === "video" ? "Preparing Video" : "Preparing Photo"}
               {photo.queue_position ? `, ${photo.queue_position} in line` : ""}
             </p>
           )}
           {photo.depth_status === "failed" && (
-            <div>
+            <div data-section="output">
               <button type="button" title="Run depth estimation again." onClick={() => api.retry(id).then(() => api.photo(id).then(setPhoto))}>
                 Retry Depth
               </button>
             </div>
           )}
-          {photo.duplicate_of && <p className="panel muted">Matches photo {photo.duplicate_of}</p>}
+          {photo.duplicate_of && <p className="panel muted" data-section="output">Matches photo {photo.duplicate_of}</p>}
           {photo.media_type === "video" && !uploadedQuilt && (
-            <section className="panel" aria-labelledby="keyframes-heading">
-              <PanelHeading id="keyframes-heading" title="Keyframes" onHelp={() => setHelp("keyframes")} />
+            <section id="keyframes-section" className={openSections.keyframes ? "panel" : "panel collapsed"} data-section="keyframes" aria-labelledby="keyframes-heading">
+              <PanelHeading id="keyframes-heading" title="Keyframes" open={openSections.keyframes} onToggle={() => setOpenSections((current) => ({ ...current, keyframes: !current.keyframes }))} onHelp={() => setHelp("keyframes")} />
               <div className="fields">
                 <label className="checks">
                   <input
@@ -1157,38 +1345,46 @@ export function EditorPage() {
                     <label>
                       Interval (seconds)
                       <input
-                        type="number"
-                        min={0.1}
-                        max={3600}
-                        step={0.1}
-                        value={keyInterval}
-                        onChange={(event) => {
-                          const next = Number(event.target.value);
-                          if (!Number.isFinite(next)) return;
-                          update({ keyframe_interval: Math.min(3600, Math.max(0.1, next)) });
+                        type="text"
+                        inputMode="decimal"
+                        value={intervalDraft ?? String(keyInterval)}
+                        title="Seconds between frame steps. The value is kept when you leave the field."
+                        onFocus={(event) => {
+                          setIntervalDraft(event.target.value);
+                          event.target.select();
+                        }}
+                        onChange={(event) => setIntervalDraft(event.target.value)}
+                        onBlur={(event) => {
+                          const text = event.target.value.trim();
+                          const next = Number(text);
+                          if (text !== "" && Number.isFinite(next)) update({ keyframe_interval: Math.min(3600, Math.max(0.1, next)) });
+                          setIntervalDraft(null);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") event.currentTarget.blur();
                         }}
                       />
                     </label>
                     <label>
-                      Keyframe
+                      Frame
                       <input
                         type="number"
                         min={0}
-                        max={(photo.source_duration ?? 0) > 0 ? Math.floor(photo.source_duration / keyInterval) : undefined}
+                        max={frameCap}
                         step={1}
-                        value={keyframeIndex}
+                        value={frameIndex}
+                        title="Frame number from the start of the file. A number past End stops at End."
                         onChange={(event) => {
-                          const next = Math.max(0, Math.round(Number(event.target.value) || 0));
-                          const duration = photo.source_duration ?? 0;
-                          const cap = duration > 0 ? Math.floor(duration / keyInterval) : next;
-                          setKeyframeIndex(Math.min(next, cap));
+                          const next = Math.round(Number(event.target.value));
+                          if (!Number.isFinite(next)) return;
+                          openFrame(next);
                         }}
                       />
                     </label>
                     <button
                       type="button"
                       className="secondary"
-                      title="Copy checked values from this keyframe onto other saved keyframes."
+                      title="Copy checked values onto saved keyframes that already store them. This does not create a keyframe."
                       onClick={() => setApplyOpen(true)}
                     >
                       Apply a Current Setting to All Keyframes
@@ -1216,8 +1412,9 @@ export function EditorPage() {
               </div>
             </section>
           )}
-          {!uploadedQuilt && <section className="panel" aria-labelledby="framing-heading">
-            <PanelHeading id="framing-heading" title="Framing" onHelp={() => setHelp("framing")} />
+          {!uploadedQuilt && <section id="picture-section" className={openSections.picture ? "panel" : "panel collapsed"} data-section="picture" aria-labelledby="picture-heading">
+            <PanelHeading id="picture-heading" title="Picture" open={openSections.picture} onToggle={() => setOpenSections((current) => ({ ...current, picture: !current.picture }))} onHelp={() => setHelp("picture")} />
+            <div className="page-stack panel-keep">
             <div className="fields">
               <div className="actions">
                 {(image ? isVr180(image.naturalWidth, image.naturalHeight, photo.stereo_pack) : isVr180(photo.image_width, photo.image_height, photo.stereo_pack)) ? (
@@ -1265,7 +1462,11 @@ export function EditorPage() {
                     <SecondsInput
                       value={photo.clip_start}
                       max={(photo.source_duration ?? 0) > 0 ? photo.source_duration : undefined}
-                      onChange={(clip_start) => update({ clip_start })}
+                      onChange={(clip_start) => {
+                        const start = Math.max(0, clip_start);
+                        update({ clip_start: start });
+                        setViewTime(start);
+                      }}
                     />
                   </label>
                   <label>
@@ -1299,35 +1500,72 @@ export function EditorPage() {
                   onChange={(event) => setZoom(Number(event.target.value))}
                 />
               </KeyedField>
-              <KeyedField label="Focus" readout={frame.focus.toFixed(2)} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "focus")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "focus") })}>
-                <input type="range" min={0} max={1} step={0.01} value={frame.focus} onChange={(event) => editFraming({ focus: Number(event.target.value) })} />
-              </KeyedField>
-              <label className="checks">
-                <input type="checkbox" checked={showFocus} onChange={(event) => setShowFocus(event.target.checked)} />
-                Show Focus
-              </label>
-              <KeyedField label="Depth" readout={Math.min(frame.depth_scale, depthMax).toFixed(1)} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "depth_scale")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "depth_scale") })}>
-                <input type="range" min={0} max={depthMax} step={0.1} value={Math.min(frame.depth_scale, depthMax)} onChange={(event) => editFraming({ depth_scale: Number(event.target.value) })} />
-              </KeyedField>
-              <KeyedField label="Depth Ease" readout={(frame.depth_ease ?? 0) <= 0 ? "Off" : `${Math.round((frame.depth_ease ?? 0) * 100)}%`} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "depth_ease")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "depth_ease") })}>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={Math.min(1, Math.max(0, frame.depth_ease ?? 0))}
-                  onChange={(event) => editFraming({ depth_ease: Number(event.target.value) })}
-                />
-              </KeyedField>
               {(photo.stereo_pack === "lr" || photo.stereo_pack === "tb") && (
                 <KeyedField label="Rotation" readout={`${Math.round(frame.view_roll ?? 0)}°`} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "view_roll")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "view_roll") })}>
                   <input type="range" min={-45} max={45} step={1} value={Math.min(45, Math.max(-45, frame.view_roll ?? 0))} onChange={(event) => editFraming({ view_roll: Number(event.target.value) })} />
                 </KeyedField>
               )}
             </div>
+              <div className="card layer-card keep-open">
+                <div className="layer-title">
+                  <h3>Full Frame</h3>
+                </div>
+                <div className="fields">
+                  <KeyedField className="pin-focus" label="Focus" readout={frame.focus.toFixed(2)} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "focus")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "focus") })}>
+                    <input type="range" min={0} max={1} step={0.01} value={frame.focus} onChange={(event) => editFraming({ focus: Number(event.target.value) })} />
+                  </KeyedField>
+                  <label className="checks">
+                    <input type="checkbox" checked={showFocus} onChange={(event) => setShowFocus(event.target.checked)} />
+                    Show Focus
+                  </label>
+                  <KeyedField label="Depth" readout={Math.min(frame.depth_scale, depthMax).toFixed(1)} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "depth_scale")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "depth_scale") })}>
+                    <input type="range" min={0} max={depthMax} step={0.1} value={Math.min(frame.depth_scale, depthMax)} onChange={(event) => editFraming({ depth_scale: Number(event.target.value) })} />
+                  </KeyedField>
+                  <KeyedField label="Depth Ease" readout={(frame.depth_ease ?? 0) <= 0 ? "Off" : `${Math.round((frame.depth_ease ?? 0) * 100)}%`} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "depth_ease")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "depth_ease") })}>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={Math.min(1, Math.max(0, frame.depth_ease ?? 0))}
+                      onChange={(event) => editFraming({ depth_ease: Number(event.target.value) })}
+                    />
+                  </KeyedField>
+                </div>
+              </div>
+              {(frame.depth_regions ?? []).map((region, index) => (
+                <DepthLayerCard
+                  key={region.id ?? region.localKey ?? index}
+                  region={region}
+                  index={index}
+                  count={(frame.depth_regions ?? []).length}
+                  active={activeDepth === index}
+                  depthMax={depthMax}
+                  onChange={(patch) => updateDepth(index, patch)}
+                  fieldSet={keyOn ? (name) => regionSet(photo.keyframes ?? [], stepTime, regionKey(photo.depth_regions[index] ?? region, index), name) : undefined}
+                  onClearField={keyOn ? (name) => update({ keyframes: clearRegion(photo.keyframes ?? [], stepTime, regionKey(photo.depth_regions[index] ?? region, index), name) }) : undefined}
+                  onActive={() => {
+                    if (activeDepth === index) {
+                      setActiveDepth(null);
+                      return;
+                    }
+                    setActiveDepth(index);
+                    setActiveLayer(null);
+                    setShow3d(false);
+                  }}
+                  onMove={(direction) => moveDepth(index, direction)}
+                  onRemove={() => removeDepth(index)}
+                  generating={ownBusy}
+                  startsOpen={Boolean(region.localKey && openDepthKeys.has(region.localKey))}
+                />
+              ))}
+              <button type="button" className="secondary" title="Add a box that uses its own focus, depth, and depth ease." onClick={addDepth}>
+                Add Depth Layer
+              </button>
+            </div>
           </section>}
-          <section className="panel" aria-labelledby="details-heading">
-            <PanelHeading id="details-heading" title="Details" onHelp={() => setHelp("details")} />
+          <section id="details-section" className={openSections.details ? "panel" : "panel collapsed"} data-section="details" aria-labelledby="details-heading">
+            <PanelHeading id="details-heading" title="Details" open={openSections.details} onToggle={() => setOpenSections((current) => ({ ...current, details: !current.details }))} onHelp={() => setHelp("details")} />
             <div className="fields">
               <label>
                 Title
@@ -1526,10 +1764,15 @@ export function EditorPage() {
               >
                 Add to Playlists
               </button>
+              <div className="danger-zone">
+                <button type="button" className="danger" title="Remove this photo from the library." onClick={() => deleteDialog.current?.showModal()} disabled={busy !== ""}>
+                  Delete Photo
+                </button>
+              </div>
             </div>
           </section>
-          {!uploadedQuilt && <section className="panel" aria-labelledby="adjustments-heading">
-            <PanelHeading id="adjustments-heading" title="Adjustments" onHelp={() => setHelp("adjustments")} />
+          {!uploadedQuilt && <section id="adjustments-section" className={openSections.adjustments ? "panel" : "panel collapsed"} data-section="adjustments" aria-labelledby="adjustments-heading">
+            <PanelHeading id="adjustments-heading" title="Adjustments" open={openSections.adjustments} onToggle={() => setOpenSections((current) => ({ ...current, adjustments: !current.adjustments }))} onHelp={() => setHelp("adjustments")} />
             <div className="fields">
               {adjustmentFields.map((field) => (
                 <label key={field.key}>
@@ -1557,8 +1800,8 @@ export function EditorPage() {
               </button>
             </div>
           </section>}
-          {!uploadedQuilt && <section className="panel" aria-labelledby="layers-heading">
-            <PanelHeading id="layers-heading" title="Layers" onHelp={() => setHelp("layers")} />
+          {!uploadedQuilt && <section id="layers-section" className={openSections.layers ? "panel" : "panel collapsed"} data-section="layers" aria-labelledby="layers-heading">
+            <PanelHeading id="layers-heading" title="Layers" open={openSections.layers} onToggle={() => setOpenSections((current) => ({ ...current, layers: !current.layers }))} onHelp={() => setHelp("layers")} />
             <div className="page-stack">
               {frame.layers.map((layer, index) => (
                 <LayerCard
@@ -1574,6 +1817,7 @@ export function EditorPage() {
                       return;
                     }
                     setActiveLayer(index);
+                    setActiveDepth(null);
                     setShow3d(false);
                   }}
                   onReplace={(file) => replaceImage(index, file)}
@@ -1608,12 +1852,27 @@ export function EditorPage() {
               </div>
             </div>
           </section>}
+            </div>
+          </div>
+          <div className="editor-dock" role="toolbar" aria-label="Editor Sections">
+            {sections.map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  title={`Show ${item.label}.`}
+                  aria-pressed={sheet === item.id}
+                  aria-controls="editor-sheet"
+                  onClick={() => pickSheet(item.id)}
+                >
+                  <Icon size={18} strokeWidth={1.75} aria-hidden="true" />
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </div>
-      <div className="actions delete-row">
-        <button type="button" className="danger" title="Remove this photo from the library." onClick={() => deleteDialog.current?.showModal()} disabled={busy !== ""}>
-          Delete Photo
-        </button>
       </div>
       <KeyframeApply open={applyOpen} photo={photo} frame={frame} onApply={onApplyKeyframe} onClose={() => setApplyOpen(false)} />
       <EditorHelp
@@ -1677,7 +1936,7 @@ export function EditorPage() {
       </dialog>
       <dialog className="dialog" ref={resetOneDialog} aria-labelledby="reset-keyframe">
         <h2 id="reset-keyframe">Reset Keyframe</h2>
-        <p>Are you sure? This deletes the saved step at this time. The controls fall back to the previous step, or to the video defaults.</p>
+        <p>Are you sure? This deletes the saved step at this time. You stay on this frame. The controls fall back to the previous step, or to the video defaults.</p>
         <div className="row">
           <button
             type="button"
@@ -1696,14 +1955,14 @@ export function EditorPage() {
       </dialog>
       <dialog className="dialog" ref={resetAllDialog} aria-labelledby="reset-all-keyframes">
         <h2 id="reset-all-keyframes">Reset All Keyframes</h2>
-        <p>Are you sure? This deletes every saved step and opens the keyframe at Start.</p>
+        <p>Are you sure? This deletes every saved step and opens the frame at Start.</p>
         <div className="row">
           <button
             type="button"
             title="Delete every saved keyframe and open the keyframe at Start."
             onClick={() => {
               update({ keyframes: [] });
-              setKeyframeIndex(startKeyframeIndex(clipStart, keyInterval, sourceDuration));
+              setViewTime(clipStart);
               resetAllDialog.current?.close();
             }}
           >
@@ -1737,6 +1996,95 @@ export function EditorPage() {
       </dialog>
     </>
   );
+
+  function updateDepth(index: number, patch: Partial<DepthRegion>) {
+    if (!photo) return;
+    const base = photo.depth_regions?.[index];
+    if (!base) return;
+    const keyOnNow = photo.media_type === "video" && photo.keyframes_enabled;
+    if (!keyOnNow) {
+      update({
+        depth_regions: (photo.depth_regions ?? []).map((region, item) => (item === index ? { ...region, ...patch } : region)),
+      });
+      return;
+    }
+    const allowed = new Set(REGION_FIELDS.map((field) => field.name));
+    const keyed: Record<string, number> = {};
+    const stored: Partial<DepthRegion> = {};
+    for (const [name, value] of Object.entries(patch)) {
+      if (typeof value === "number" && allowed.has(name)) {
+        keyed[name] = value;
+        continue;
+      }
+      Object.assign(stored, { [name]: value });
+    }
+    const depth_regions = Object.keys(stored).length
+      ? (photo.depth_regions ?? []).map((region, item) => (item === index ? { ...region, ...stored } : region))
+      : photo.depth_regions;
+    const keyframes = Object.keys(keyed).length
+      ? writeRegion(photo.keyframes ?? [], stepTime, regionKey(base, index), keyed)
+      : photo.keyframes;
+    setPhoto({ ...photo, depth_regions, keyframes });
+  }
+
+  function addDepth() {
+    if (!photo) return;
+    const localKey = `depth-${Date.now()}`;
+    const region: DepthRegion = {
+      x: 0.25,
+      y: 0.25,
+      w: 0.5,
+      h: 0.5,
+      focus: photo.focus,
+      depth_scale: photo.depth_scale,
+      depth_ease: photo.depth_ease ?? 0,
+      localKey,
+    };
+    const depth_regions = [...(photo.depth_regions ?? []), region];
+    const keyframes = (photo.keyframes ?? []).map((row) => {
+      const copied: Record<string, number> = {};
+      if (typeof row.framing.focus === "number") copied.focus = row.framing.focus;
+      if (typeof row.framing.depth_scale === "number") copied.depth_scale = row.framing.depth_scale;
+      if (typeof row.framing.depth_ease === "number") copied.depth_ease = row.framing.depth_ease;
+      if (!Object.keys(copied).length) return row;
+      return { ...row, regions: { ...(row.regions ?? {}), [localKey]: copied } };
+    });
+    update({ depth_regions, keyframes });
+    setOpenDepthKeys((current) => new Set(current).add(localKey));
+    setActiveDepth(depth_regions.length - 1);
+    setActiveLayer(null);
+    setShow3d(false);
+  }
+
+  function removeDepth(index: number) {
+    if (!photo) return;
+    const key = regionKey(photo.depth_regions[index], index);
+    const depth_regions = photo.depth_regions.filter((_, item) => item !== index);
+    const keyframes = (photo.keyframes ?? []).flatMap((row) => {
+      if (!row.regions?.[key]) return [row];
+      const regions = { ...row.regions };
+      delete regions[key];
+      if (!Object.keys(row.framing).length && !Object.keys(row.layers).length && !Object.keys(regions).length) return [];
+      return [{ ...row, regions }];
+    });
+    update({ depth_regions, keyframes });
+    setActiveDepth((current) => {
+      if (current === null) return null;
+      if (current === index) return null;
+      return current > index ? current - 1 : current;
+    });
+  }
+
+  function moveDepth(index: number, direction: -1 | 1) {
+    if (!photo) return;
+    const next = index + direction;
+    const regions = [...(photo.depth_regions ?? [])];
+    if (next < 0 || next >= regions.length) return;
+    const [row] = regions.splice(index, 1);
+    regions.splice(next, 0, row);
+    update({ depth_regions: regions });
+    setActiveDepth((current) => (current === index ? next : current === next ? index : current));
+  }
 
   function updateLayer(index: number, patch: Partial<Layer>) {
     if (!photo) return;
@@ -1881,6 +2229,7 @@ function payload(photo: Photo) {
     stereo_pack: photo.stereo_pack === "lr" || photo.stereo_pack === "tb" ? photo.stereo_pack : "",
     stereo_eye: photo.stereo_eye === "rl" ? "rl" : photo.stereo_pack === "lr" || photo.stereo_pack === "tb" ? "lr" : "",
     layers: photo.layers.map(({ localKey: _localKey, image_url: _imageUrl, ...layer }) => layer),
+    depth_regions: (photo.depth_regions ?? []).map(({ localKey: _localKey, sort_order: _order, ...region }) => region),
     playlist_ids: photo.playlist_ids,
   };
 }
@@ -1930,16 +2279,18 @@ function KeyedField({
   readout,
   keyed,
   onClear,
+  className,
   children,
 }: {
   label: string;
   readout: string;
   keyed: boolean;
   onClear: () => void;
+  className?: string;
   children: ReactNode;
 }) {
   return (
-    <div className={keyed ? "keyed-field on" : "keyed-field"}>
+    <div className={[keyed ? "keyed-field on" : "keyed-field", className].filter(Boolean).join(" ")}>
       <label>
         <span className="label-row">
           <span>{label}</span>
@@ -1960,6 +2311,22 @@ function KeyedField({
       )}
     </div>
   );
+}
+
+function blobImage(blob: Blob) {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Depth image failed"));
+    };
+    img.src = url;
+  });
 }
 
 function loadImage(url: string) {

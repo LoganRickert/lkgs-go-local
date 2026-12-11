@@ -136,27 +136,72 @@ def _extrude(
     layer_depth: float,
     thickness: float,
     beta: float,
-    focus: float,
-    depth_scale: float,
-    ease: float,
+    focus,
+    depth_scale,
+    ease,
 ) -> np.ndarray:
-    front = _layer_disparity(layer_depth, focus, depth_scale, ease) * beta
+    if np.ndim(focus) == 0 and np.ndim(depth_scale) == 0 and np.ndim(ease) == 0:
+        front = _layer_disparity(layer_depth, float(focus), float(depth_scale), float(ease or 0)) * beta
+        back_depth = min(max(layer_depth - thickness, 0.0), 1.0)
+        back = _layer_disparity(back_depth, float(focus), float(depth_scale), float(ease or 0)) * beta
+        front_shift = int(np.rint(front))
+        back_shift = int(np.rint(back))
+        if thickness > 0 and front_shift != back_shift:
+            side = _smear(alpha, back_shift, front_shift)
+            canvas = _over(canvas, color * np.float32(0.55), side)
+        face = _shift_plane(alpha, front_shift)
+        paint = color if color.ndim == 1 else _shift_plane(color, front_shift)
+        return _over(canvas, paint, face)
+    front_map = np.rint(_layer_disparity(layer_depth, focus, depth_scale, ease) * np.float32(beta)).astype(np.int32)
     back_depth = min(max(layer_depth - thickness, 0.0), 1.0)
-    back = _layer_disparity(back_depth, focus, depth_scale, ease) * beta
-    front_shift = int(np.rint(front))
-    back_shift = int(np.rint(back))
-    if thickness > 0 and front_shift != back_shift:
-        side = _smear(alpha, back_shift, front_shift)
+    back_map = np.rint(_layer_disparity(back_depth, focus, depth_scale, ease) * np.float32(beta)).astype(np.int32)
+    if thickness > 0 and not np.array_equal(front_map, back_map):
+        side = _smear_maps(alpha, back_map, front_map)
         canvas = _over(canvas, color * np.float32(0.55), side)
-    face = _shift_plane(alpha, front_shift)
-    paint = color if color.ndim == 1 else _shift_plane(color, front_shift)
+    face = _shift_by_map(alpha, front_map)
+    paint = color if color.ndim == 1 else _shift_by_map(color, front_map)
     return _over(canvas, paint, face)
 
 
-def _layer_disparity(depth: float, focus: float, depth_scale: float, ease: float) -> float:
+def _layer_disparity(depth: float, focus, depth_scale, ease):
     from app.services.quilt import shape_disparity
 
-    return float(shape_disparity(np.float32(depth), focus, depth_scale, ease))
+    if np.ndim(focus) == 0 and np.ndim(depth_scale) == 0 and np.ndim(ease) == 0:
+        return float(shape_disparity(np.float32(depth), focus, depth_scale, ease))
+    plane = np.full(np.shape(focus), np.float32(depth), np.float32)
+    return shape_disparity(plane, focus, depth_scale, ease)
+
+
+def _shift_by_map(plane: np.ndarray, deltas: np.ndarray) -> np.ndarray:
+    """Move each source pixel left by its own delta. A positive delta matches the photo warp."""
+
+    out = np.zeros_like(plane)
+    shifts = np.asarray(deltas, np.int32)
+    for delta in range(int(shifts.min()), int(shifts.max()) + 1):
+        chosen = shifts == delta
+        if not np.any(chosen):
+            continue
+        if plane.ndim == 2:
+            masked = np.where(chosen, plane, np.zeros((), dtype=plane.dtype))
+            out = np.maximum(out, _shift_plane(masked, delta))
+            continue
+        masked = np.where(chosen[:, :, None], plane, np.zeros((), dtype=plane.dtype))
+        shifted = _shift_plane(masked, delta)
+        cover = _shift_plane(chosen.astype(np.float32), delta) > 0.5
+        out = np.where(cover[:, :, None], shifted, out)
+    return out
+
+
+def _smear_maps(alpha: np.ndarray, start: np.ndarray, end: np.ndarray) -> np.ndarray:
+    low = np.minimum(start, end)
+    high = np.maximum(start, end)
+    side = np.zeros_like(alpha)
+    for delta in range(int(low.min()), int(high.max()) + 1):
+        mask = ((low <= delta) & (high >= delta)).astype(alpha.dtype)
+        if float(mask.max()) <= 0:
+            continue
+        side = np.maximum(side, _shift_plane(alpha * mask, delta))
+    return side
 
 
 def _shift_plane(plane: np.ndarray, delta: int) -> np.ndarray:

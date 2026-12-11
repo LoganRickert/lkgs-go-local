@@ -53,6 +53,12 @@ def render_arrays(
     color, depth = _crop_stereo(photo, color, depth)
     if _vr180(color, photo):
         return _render_vr180(photo, layers, layout, color, depth)
+    if depth.shape[:2] != color.shape[:2]:
+        depth = resize_to(depth, color.shape[1], color.shape[0])
+    from app.services.depth_regions import apply_local_depth, apply_own_depth
+
+    depth = apply_own_depth(color, depth, photo)
+    depth = apply_local_depth(depth, photo)
     color = grade_rgb(
         color,
         getattr(photo, "brightness", 0) or 0,
@@ -62,8 +68,6 @@ def render_arrays(
         getattr(photo, "tint", 0) or 0,
         getattr(photo, "hue", 0) or 0,
     )
-    if depth.shape[:2] != color.shape[:2]:
-        depth = resize_to(depth, color.shape[1], color.shape[0])
     tile_width = int(layout["tile_width"])
     tile_height = int(layout["tile_height"])
     placement = frame_placement(
@@ -82,13 +86,12 @@ def render_arrays(
         placement,
         tile_width,
         tile_height,
-        _side_margin(photo.focus, photo.depth_scale, getattr(photo, "depth_ease", 0) or 0),
+        _photo_margin(photo),
     )
     framed, framed_depth = _roll_frame(framed, framed_depth, _photo_roll(photo), origin, tile_width)
     center = slice(origin, origin + tile_width)
-    shaped = shape_disparity(framed_depth, photo.focus, photo.depth_scale, getattr(photo, "depth_ease", 0) or 0)
+    shaped, jump, focus, scale, ease = _depth_shift(photo, framed_depth, origin, tile_width)
     edge = photo.depth_edge if photo.depth_edge in {"black", "background"} else ""
-    jump = 0.18 * abs(float(photo.depth_scale))
     views = [
         view[:, center]
         for view in render_forward(
@@ -103,9 +106,9 @@ def render_arrays(
         views,
         framed_depth[:, center],
         layers,
-        float(photo.focus),
-        float(photo.depth_scale),
-        float(getattr(photo, "depth_ease", 0) or 0),
+        focus,
+        scale,
+        ease,
         layer_dir(photo),
     )
     return pack_views(
@@ -151,20 +154,30 @@ def depth_ease_width(ease: float) -> float:
     return 0.12 + (1.0 - amount) * 2.5
 
 
-def shape_disparity(depth, focus: float, depth_scale: float, ease: float = 0.0):
+def shape_disparity(depth, focus, depth_scale, ease=0.0):
     """Pixel shift of one depth map. Ease 0 is (depth - focus) * scale.
 
     Above 0, a tanh keeps that same slope at the focus and flattens both
     ends, so a near surface cannot pull the eyes as hard as the subject.
-    The client relief uses the same width.
+    The client relief uses the same width. Focus, scale, and ease may be
+    one number or a map, so each pixel can follow its own depth layer.
     """
 
-    delta = np.asarray(depth, np.float32) - np.float32(focus)
-    scale = np.float32(depth_scale)
-    if float(ease or 0) <= 0:
-        return delta * scale
-    width = np.float32(depth_ease_width(ease))
-    return scale * width * np.tanh(delta / width)
+    focus_arr = np.asarray(focus, np.float32)
+    scale_arr = np.asarray(depth_scale, np.float32)
+    ease_arr = np.asarray(0.0 if ease is None else ease, np.float32)
+    delta = np.asarray(depth, np.float32) - focus_arr
+    linear = delta * scale_arr
+    if ease_arr.ndim == 0 and float(ease_arr) <= 0:
+        return linear
+    if ease_arr.ndim > 0 and not np.any(ease_arr > 0):
+        return linear
+    amount = np.clip(ease_arr, 0.0, 1.0)
+    width = np.float32(0.12) + (np.float32(1.0) - amount) * np.float32(2.5)
+    eased = scale_arr * width * np.tanh(delta / np.maximum(width, np.float32(1e-6)))
+    if ease_arr.ndim == 0:
+        return eased
+    return np.where(ease_arr <= 0, linear, eased)
 
 
 def disparity_reach(focus: float, depth_scale: float, ease: float = 0.0) -> float:
@@ -182,6 +195,43 @@ def _side_margin(focus: float, depth_scale: float, ease: float = 0.0) -> int:
     """Pixels a side view can shift. That is as far as extra samples can help."""
 
     return int(math.ceil(disparity_reach(focus, depth_scale, ease)))
+
+
+def _photo_margin(photo) -> int:
+    """Side samples for the strongest depth layer, so a small region is not clipped."""
+
+    from app.services.depth_regions import largest_reach, regions_of
+
+    ease = float(getattr(photo, "depth_ease", 0) or 0)
+    return int(math.ceil(largest_reach(float(photo.focus), float(photo.depth_scale), ease, regions_of(photo))))
+
+
+def _depth_shift(photo, framed_depth: np.ndarray, origin: int, tile_width: int):
+    """Shaped disparity, the jump threshold, and the curve used to shift drawings.
+
+    With no extra depth layers this is one focus, one scale, and one ease.
+    """
+
+    from app.services.depth_regions import largest_jump, parameter_maps, regions_of
+
+    ease = float(getattr(photo, "depth_ease", 0) or 0)
+    regions = regions_of(photo)
+    if not regions:
+        shaped = shape_disparity(framed_depth, photo.focus, photo.depth_scale, ease)
+        return shaped, 0.18 * abs(float(photo.depth_scale)), float(photo.focus), float(photo.depth_scale), ease
+    focus_map, scale_map, ease_map = parameter_maps(
+        framed_depth.shape[0],
+        framed_depth.shape[1],
+        float(photo.focus),
+        float(photo.depth_scale),
+        ease,
+        regions,
+        origin,
+        tile_width,
+    )
+    shaped = shape_disparity(framed_depth, focus_map, scale_map, ease_map)
+    center = slice(int(origin), int(origin) + int(tile_width))
+    return shaped, largest_jump(float(photo.depth_scale), regions), focus_map[:, center], scale_map[:, center], ease_map[:, center]
 
 
 def _oversample_sides(
@@ -499,7 +549,7 @@ def _render_vr180(photo: Photo, layers: list[Layer], layout: dict, color: np.nda
         depth = resize_to(depth, color.shape[1], color.shape[0])
     tile_width = int(layout["tile_width"])
     tile_height = int(layout["tile_height"])
-    margin = _side_margin(photo.focus, photo.depth_scale, getattr(photo, "depth_ease", 0) or 0)
+    margin = _photo_margin(photo)
     roll = _photo_roll(photo)
     framed, origin = paint_perspective(
         color, photo.fit_mode, photo.pan_x, photo.pan_y, photo.zoom, tile_width, tile_height, margin, roll
@@ -508,9 +558,8 @@ def _render_vr180(photo: Photo, layers: list[Layer], layout: dict, color: np.nda
         depth, photo.fit_mode, photo.pan_x, photo.pan_y, photo.zoom, tile_width, tile_height, margin, roll
     )
     center = slice(origin, origin + tile_width)
-    shaped = shape_disparity(framed_depth, photo.focus, photo.depth_scale, getattr(photo, "depth_ease", 0) or 0)
+    shaped, jump, focus, scale, ease = _depth_shift(photo, framed_depth, origin, tile_width)
     edge = photo.depth_edge if photo.depth_edge in {"black", "background"} else ""
-    jump = 0.18 * abs(float(photo.depth_scale))
     views = [
         view[:, center]
         for view in render_forward(
@@ -525,9 +574,9 @@ def _render_vr180(photo: Photo, layers: list[Layer], layout: dict, color: np.nda
         views,
         framed_depth[:, center],
         layers,
-        float(photo.focus),
-        float(photo.depth_scale),
-        float(getattr(photo, "depth_ease", 0) or 0),
+        focus,
+        scale,
+        ease,
         layer_dir(photo),
     )
     return pack_views(

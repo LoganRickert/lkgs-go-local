@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.models import Layer, Photo, Playlist, PlaylistItem
+from app.models import DepthRegion, Layer, Photo, Playlist, PlaylistItem
 from app.services.hashing import settings_hash, sha256_file
 from app.services.layers import ASSET_NAME
 from app.services.library_store import copy_file, photo_dir, tags_text
@@ -111,6 +111,7 @@ def export_playlist(session: Session, playlist: Playlist, include_photos: bool) 
             "keyframe_interval": float(getattr(photo, "keyframe_interval", 1) or 1),
             "keyframes": _export_keyframes(photo),
             "layers": [_layer_dict(layer) for layer in photo.layers],
+            "depth_regions": [_region_dict(region) for region in photo.depth_regions],
         }
         items.append(entry)
         if include_photos:
@@ -284,6 +285,7 @@ def _clone_photo(session: Session, settings: Settings, existing: Photo, raw: dic
             copy_file(Path(source), dest)
             setattr(photo, attr, str(dest))
     _add_layers(session, photo, raw.get("layers") or [])
+    _add_depth_regions(session, photo, raw.get("depth_regions") or [])
     if existing.source_path:
         _copy_layer_assets(Path(existing.source_path).parent / "layers", folder, raw.get("layers") or [])
     _apply_keyframes(session, photo, raw)
@@ -359,6 +361,7 @@ def _photo_from_zip(
             side_path.write_bytes(archive.read(side))
             photo.sidecar_path = str(side_path)
     _add_layers(session, photo, raw.get("layers") or [])
+    _add_depth_regions(session, photo, raw.get("depth_regions") or [])
     _take_layer_files(archive, source_name, folder, raw.get("layers") or [])
     _apply_keyframes(session, photo, raw)
     photo.settings_hash = settings_hash(photo, list(photo.layers))
@@ -403,6 +406,46 @@ def _add_layers(session: Session, photo: Photo, layers: list) -> None:
     session.flush()
 
 
+def _add_depth_regions(session: Session, photo: Photo, regions: list) -> None:
+    from app.services.depth_regions import clamp_box
+
+    for index, raw in enumerate(regions):
+        if not isinstance(raw, dict):
+            continue
+        x, y, w, h = clamp_box(raw.get("x") or 0, raw.get("y") or 0, raw.get("w") or 0.5, raw.get("h") or 0.5)
+        session.add(
+            DepthRegion(
+                photo_id=photo.id,
+                sort_order=int(raw.get("order") if raw.get("order") is not None else index),
+                x=x,
+                y=y,
+                w=w,
+                h=h,
+                focus=min(max(float(raw.get("focus") if raw.get("focus") is not None else 0.5), 0.0), 1.0),
+                depth_scale=max(float(raw.get("depth_scale") if raw.get("depth_scale") is not None else 0), 0.0),
+                depth_ease=min(max(float(raw.get("depth_ease") or 0), 0.0), 1.0),
+                own_depth=bool(raw.get("own_depth")),
+                local_depth=bool(raw.get("local_depth")),
+            )
+        )
+    session.flush()
+
+
+def _region_dict(region: DepthRegion) -> dict:
+    return {
+        "x": region.x,
+        "y": region.y,
+        "w": region.w,
+        "h": region.h,
+        "focus": region.focus,
+        "depth_scale": region.depth_scale,
+        "depth_ease": float(getattr(region, "depth_ease", 0) or 0),
+        "own_depth": bool(getattr(region, "own_depth", False)),
+        "local_depth": bool(getattr(region, "local_depth", False)),
+        "order": region.sort_order,
+    }
+
+
 def _export_keyframes(photo: Photo):
     from app.services.keyframes import export_keyframes
 
@@ -414,7 +457,7 @@ def _apply_keyframes(session: Session, photo: Photo, raw: dict) -> None:
 
     photo.keyframes_enabled = bool(raw.get("keyframes_enabled"))
     photo.keyframe_interval = clamp_interval(raw.get("keyframe_interval") if raw.get("keyframe_interval") is not None else 1)
-    replace_keyframes(session, photo, raw.get("keyframes") or [], list(photo.layers))
+    replace_keyframes(session, photo, raw.get("keyframes") or [], list(photo.layers), list(photo.depth_regions))
 
 
 def _layer_dict(layer: Layer) -> dict:

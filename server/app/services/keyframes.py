@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 from sqlalchemy.orm import Session
 
-from app.models import Keyframe, Layer, Photo
+from app.models import DepthRegion, Keyframe, Layer, Photo
 
 # (attribute, "number" or "hold")
 FRAMING_FIELDS: tuple[tuple[str, str], ...] = (
@@ -62,6 +62,18 @@ def fields_for(kind: str) -> list[tuple[str, str]]:
     return [*COMMON_FIELDS, *LAYER_EXTRAS.get(kind, ())]
 
 
+# Box and curve of an added depth layer. The full frame stays in FRAMING_FIELDS.
+REGION_FIELDS: tuple[tuple[str, str], ...] = (
+    ("x", "number"),
+    ("y", "number"),
+    ("w", "number"),
+    ("h", "number"),
+    ("focus", "number"),
+    ("depth_scale", "number"),
+    ("depth_ease", "number"),
+)
+
+
 def clamp_interval(value: float) -> float:
     try:
         number = float(value)
@@ -105,8 +117,30 @@ def sample_tracks(photo, layers: list, tracks: list[dict], moment: float) -> tup
     return framing, by_layer
 
 
+def sample_regions(regions: list, tracks: list[dict], moment: float) -> dict[int, dict]:
+    """Resolved depth-layer fields keyed by region id."""
+
+    times = [float(row["time"]) for row in tracks]
+    by_region: dict[int, dict] = {}
+    for region in regions:
+        values = {}
+        for name, mode in REGION_FIELDS:
+            values[name] = _resolve(
+                mode,
+                getattr(region, name, None),
+                _region_events(tracks, getattr(region, "id", None), name),
+                moment,
+                times,
+            )
+        if getattr(region, "id", None) is not None:
+            by_region[int(region.id)] = values
+    return by_region
+
+
 def frame_stand_in(photo: Photo, layers: list[Layer], tracks: list[dict], moment: float):
     """A copy of the photo and layers with the sample applied. The saved rows stay put."""
+
+    from app.services.depth_regions import regions_of
 
     framing, by_layer = sample_tracks(photo, layers, tracks, moment)
     view = SimpleNamespace()
@@ -122,6 +156,17 @@ def frame_stand_in(photo: Photo, layers: list[Layer], tracks: list[dict], moment
         for name, value in by_layer.get(int(layer.id), {}).items():
             setattr(copy, name, value)
         copies.append(copy)
+    regions = regions_of(photo)
+    sampled = sample_regions(regions, tracks, moment)
+    region_copies = []
+    for region in regions:
+        copy = SimpleNamespace()
+        for column in DepthRegion.__table__.columns:
+            setattr(copy, column.key, getattr(region, column.key))
+        for name, value in sampled.get(int(region.id), {}).items():
+            setattr(copy, name, value)
+        region_copies.append(copy)
+    view.depth_regions = region_copies
     return view, copies
 
 
@@ -133,6 +178,7 @@ def parsed_keyframes(photo: Photo) -> list[dict]:
                 "time": float(row.time),
                 "framing": _load_object(row.framing_json),
                 "layers": _load_layers(row.layers_json),
+                "regions": _load_layers(getattr(row, "regions_json", None)),
             }
         )
     rows.sort(key=lambda item: item["time"])
@@ -140,14 +186,16 @@ def parsed_keyframes(photo: Photo) -> list[dict]:
 
 
 def apply_checked(tracks: list[dict], moment: float, checked: dict, direction: str) -> list[dict]:
-    """Copy checked values onto saved keyframes. Does not create steps, and leaves this step alone.
+    """Update checked fields on saved keyframes that already store them.
 
-    direction is "left" (earlier), "right" (later), or "all".
+    A field that a step never had is left off, so this does not create a keyframe.
+    This step is left as it is. direction is "left" (earlier), "right" (later), or "all".
     """
 
     current = _ms(moment)
     framing_checked = dict(checked.get("framing") or {})
     layer_checked = {str(key): dict(value) for key, value in (checked.get("layers") or {}).items()}
+    region_checked = {str(key): dict(value) for key, value in (checked.get("regions") or {}).items()}
     updated = []
     for row in tracks:
         when = float(row["time"])
@@ -155,11 +203,26 @@ def apply_checked(tracks: list[dict], moment: float, checked: dict, direction: s
             updated.append(row)
             continue
         framing = dict(row.get("framing") or {})
-        framing.update(framing_checked)
+        for name, value in framing_checked.items():
+            if name in framing:
+                framing[name] = value
         layers = {str(key): dict(value) for key, value in (row.get("layers") or {}).items()}
         for key, fields in layer_checked.items():
-            layers.setdefault(key, {}).update(fields)
-        updated.append({"time": when, "framing": framing, "layers": layers})
+            stored = layers.get(key)
+            if stored is None:
+                continue
+            for name, value in fields.items():
+                if name in stored:
+                    stored[name] = value
+        regions = {str(key): dict(value) for key, value in (row.get("regions") or {}).items()}
+        for key, fields in region_checked.items():
+            stored = regions.get(key)
+            if stored is None:
+                continue
+            for name, value in fields.items():
+                if name in stored:
+                    stored[name] = value
+        updated.append({"time": when, "framing": framing, "layers": layers, "regions": regions})
     return updated
 
 
@@ -168,9 +231,13 @@ def without_time(tracks: list[dict], moment: float) -> list[dict]:
     return [row for row in tracks if _ms(float(row["time"])) != current]
 
 
-def replace_keyframes(session: Session, photo: Photo, raw_list, ordered_layers: list[Layer]) -> None:
+def replace_keyframes(session: Session, photo: Photo, raw_list, ordered_layers: list[Layer], ordered_regions=None) -> None:
     """Replace saved steps. Layer keys of the form index:N bind to the layer in that position."""
 
+    from app.services.depth_regions import regions_of
+
+    if ordered_regions is None:
+        ordered_regions = regions_of(photo)
     photo.keyframes.clear()
     session.flush()
     seen: set[int] = set()
@@ -188,7 +255,8 @@ def replace_keyframes(session: Session, photo: Photo, raw_list, ordered_layers: 
             continue
         framing = _clean_framing(raw.get("framing") or {})
         layers = _clean_layers(raw.get("layers") or {}, ordered_layers)
-        if not framing and not layers:
+        regions = _clean_regions(raw.get("regions") or {}, ordered_regions)
+        if not framing and not layers and not regions:
             continue
         seen.add(stamp)
         photo.keyframes.append(
@@ -197,6 +265,7 @@ def replace_keyframes(session: Session, photo: Photo, raw_list, ordered_layers: 
                 time=stamp / 1000.0,
                 framing_json=json.dumps(framing, sort_keys=True, separators=(",", ":")),
                 layers_json=json.dumps(layers, sort_keys=True, separators=(",", ":")),
+                regions_json=json.dumps(regions, sort_keys=True, separators=(",", ":")),
             )
         )
 
@@ -204,7 +273,10 @@ def replace_keyframes(session: Session, photo: Photo, raw_list, ordered_layers: 
 def export_keyframes(photo: Photo) -> list[dict]:
     """Layer maps use index:N so an import can bind them after new layer ids are assigned."""
 
+    from app.services.depth_regions import regions_of
+
     order = {int(layer.id): index for index, layer in enumerate(photo.layers)}
+    region_order = {int(region.id): index for index, region in enumerate(regions_of(photo)) if getattr(region, "id", None)}
     exported = []
     for row in parsed_keyframes(photo):
         layers = {}
@@ -213,7 +285,16 @@ def export_keyframes(photo: Photo) -> list[dict]:
                 layers[f"index:{order[int(key)]}"] = fields
             elif str(key).startswith("index:"):
                 layers[str(key)] = fields
-        exported.append({"time": row["time"], "framing": row["framing"], "layers": layers})
+        regions = {}
+        for key, fields in (row.get("regions") or {}).items():
+            if str(key).isdigit() and int(key) in region_order:
+                regions[f"index:{region_order[int(key)]}"] = fields
+            elif str(key).startswith("index:"):
+                regions[str(key)] = fields
+        item = {"time": row["time"], "framing": row["framing"], "layers": layers}
+        if regions:
+            item["regions"] = regions
+        exported.append(item)
     return exported
 
 
@@ -274,6 +355,19 @@ def _framing_events(tracks: list[dict], name: str) -> list[tuple[float, object]]
     return events
 
 
+def _region_events(tracks: list[dict], region_id, name: str) -> list[tuple[float, object]]:
+    if region_id is None:
+        return []
+    key = str(region_id)
+    events = []
+    for row in tracks:
+        fields = (row.get("regions") or {}).get(key) or {}
+        if name in fields:
+            events.append((float(row["time"]), fields[name]))
+    events.sort(key=lambda item: item[0])
+    return events
+
+
 def _layer_events(tracks: list[dict], layer_id, name: str) -> list[tuple[float, object]]:
     if layer_id is None:
         return []
@@ -321,6 +415,48 @@ def _clean_layers(raw, ordered_layers: list[Layer]) -> dict:
         if stored and layer.id:
             cleaned[str(layer.id)] = stored
     return cleaned
+
+
+def _clean_regions(raw, ordered_regions: list) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    by_id = {str(region.id): region for region in ordered_regions if getattr(region, "id", None)}
+    cleaned = {}
+    for key, fields in raw.items():
+        region = _region_for_key(str(key), ordered_regions, by_id)
+        if region is None or not isinstance(fields, dict):
+            continue
+        stored = {}
+        for name, mode in REGION_FIELDS:
+            if name not in fields:
+                continue
+            parsed = _clean_value(name, mode, fields[name])
+            if parsed is None:
+                continue
+            stored[name] = _clamp_region(name, float(parsed))
+        if stored and getattr(region, "id", None):
+            cleaned[str(region.id)] = stored
+    return cleaned
+
+
+def _region_for_key(key: str, ordered_regions: list, by_id: dict) :
+    if key.startswith("index:"):
+        try:
+            index = int(key.split(":", 1)[1])
+        except ValueError:
+            return None
+        if 0 <= index < len(ordered_regions):
+            return ordered_regions[index]
+        return None
+    return by_id.get(key)
+
+
+def _clamp_region(name: str, number: float) -> float:
+    if name in {"x", "y"}:
+        return min(max(number, 0.0), 0.95)
+    if name in {"w", "h"}:
+        return min(max(number, 0.05), 1.0)
+    return number
 
 
 def _layer_for_key(key: str, ordered_layers: list[Layer], by_id: dict[str, Layer]) -> Layer | None:

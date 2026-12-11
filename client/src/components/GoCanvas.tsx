@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type { Layer } from "../api";
+import type { DepthRegion, Layer } from "../api";
+import { fillOwnerMap } from "../depthRegions";
 import { TILE_HEIGHT, TILE_WIDTH, focusRgb } from "../frame";
 import { paintFrame, positionSlides } from "../project";
 import { gradeRect, type Grade } from "../grade";
@@ -20,7 +21,10 @@ type Props = {
   grade: Grade;
   layers: Layer[];
   activeLayer: number | null;
+  depthRegions?: DepthRegion[];
+  activeDepth?: number | null;
   onLayerChange: (index: number, patch: Partial<Layer>) => void;
+  onDepthChange?: (index: number, patch: Partial<DepthRegion>) => void;
   onPan: (x: number, y: number) => void;
 };
 
@@ -29,7 +33,7 @@ type Drag =
   | { mode: "move"; x: number; y: number; layerX: number; layerY: number; layerW: number; layerH: number; index: number }
   | { mode: "resize"; x: number; y: number; layerX: number; layerY: number; layerW: number; layerH: number; index: number };
 
-export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showFocus, stereoPack = "", stereoEye = "", viewRoll = 0, grade, layers, activeLayer, onLayerChange, onPan }: Props) {
+export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showFocus, stereoPack = "", stereoEye = "", viewRoll = 0, grade, layers, activeLayer, depthRegions = [], activeDepth = null, onLayerChange, onDepthChange, onPan }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const drag = useRef<Drag | null>(null);
   const [fontTick, setFontTick] = useState(0);
@@ -50,6 +54,13 @@ export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showF
     };
   }, [imageKey]);
   const paintedFonts = useRef(0);
+  const viewRef = useRef({
+    image, depth, fitMode, panX, panY, zoom, focus, showFocus, stereoPack, stereoEye, viewRoll, grade, layers, activeLayer, depthRegions, activeDepth, fontTick, imageTick,
+  });
+  viewRef.current = {
+    image, depth, fitMode, panX, panY, zoom, focus, showFocus, stereoPack, stereoEye, viewRoll, grade, layers, activeLayer, depthRegions, activeDepth, fontTick, imageTick,
+  };
+  const scheduleRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -59,129 +70,209 @@ export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showF
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, width, height);
-    ctx.fillStyle = "#111";
-    ctx.fillRect(0, 0, width, height);
-    if (!image) return;
-    const placed = paintFrame(ctx, image, fitMode, panX, panY, zoom, width, height, stereoPack, stereoEye, viewRoll);
-    gradeRect(ctx, placed.x, placed.y, placed.w, placed.h, grade);
-    const depthPixels = depth && (showFocus || layers.some((layer) => layer.enabled))
-      ? framedDepth(depth, fitMode, panX, panY, zoom, width, height, stereoPack, stereoEye, viewRoll)
-      : null;
-    if (depth && depthPixels && showFocus) {
-      const depthX = placed.x;
-      const depthY = placed.y;
-      const depthW = placed.w;
-      const depthH = placed.h;
-      const mask = document.createElement("canvas");
-      mask.width = width;
-      mask.height = height;
-      const maskCtx = mask.getContext("2d");
-      if (maskCtx) {
-        const band = maskCtx.createImageData(width, height);
-        const [red, green, blue] = focusRgb(focus);
-        const left = Math.floor(depthX);
-        const top = Math.floor(depthY);
-        const right = Math.ceil(depthX + depthW);
-        const bottom = Math.ceil(depthY + depthH);
-        const core = 0.018;
-        const edge = 0.05;
-        for (let y = top; y < bottom; y += 1) {
-          for (let x = left; x < right; x += 1) {
-            const i = (y * width + x) * 4;
-            const distance = Math.abs(depthPixels[i] / 255 - focus);
-            if (distance >= edge) continue;
-            const span = distance <= core ? 1 : 1 - (distance - core) / (edge - core);
-            const fade = span * span * (3 - 2 * span);
-            band.data[i] = red;
-            band.data[i + 1] = green;
-            band.data[i + 2] = blue;
-            band.data[i + 3] = Math.round(200 * fade);
+    const photo = document.createElement("canvas");
+    photo.width = width;
+    photo.height = height;
+    const photoCtx = photo.getContext("2d");
+    const depthSample = document.createElement("canvas");
+    depthSample.width = width;
+    depthSample.height = height;
+    const depthCtx = depthSample.getContext("2d", { willReadFrequently: true });
+    const drawings = document.createElement("canvas");
+    drawings.width = width;
+    drawings.height = height;
+    const drawingCtx = drawings.getContext("2d");
+    const scratch = document.createElement("canvas");
+    scratch.width = width;
+    scratch.height = height;
+    const mask = document.createElement("canvas");
+    mask.width = width;
+    mask.height = height;
+    const maskCtx = mask.getContext("2d", { willReadFrequently: true });
+    const band = maskCtx?.createImageData(width, height) ?? null;
+    const owners = new Int16Array(width * height);
+    if (!ctx || !photoCtx || !depthCtx || !drawingCtx || !maskCtx || !band) return;
+    let pictureKey = "";
+    let layerKey = "";
+    let drawingsStale = true;
+    let focusKey = "";
+    let ownerKey = "";
+    let compositeKey = "";
+    let pictureStamp = 0;
+    let lastImage: HTMLImageElement | null = null;
+    let lastDepth: HTMLImageElement | null = null;
+    let depthPixels: Uint8ClampedArray | null = null;
+    let placed = { x: 0, y: 0, w: width, h: height };
+    let raf = 0;
+    let alive = true;
+    const draw = () => {
+      raf = 0;
+      const view = viewRef.current;
+      if (!view.image) {
+        if (pictureKey !== "empty") {
+          pictureKey = "empty";
+          layerKey = "";
+          drawingsStale = true;
+          focusKey = "";
+          ownerKey = "";
+          compositeKey = "";
+          lastImage = null;
+          lastDepth = null;
+          depthPixels = null;
+          ctx.fillStyle = "#111";
+          ctx.fillRect(0, 0, width, height);
+        }
+        return;
+      }
+      const needDepth = Boolean(view.depth && (view.showFocus || view.layers.some((layer) => layer.enabled)));
+      const nextPicture = pictureSignature(view, needDepth);
+      if (nextPicture !== pictureKey || view.image !== lastImage || view.depth !== lastDepth) {
+        pictureKey = nextPicture;
+        pictureStamp += 1;
+        lastImage = view.image;
+        lastDepth = view.depth;
+        drawingsStale = true;
+        focusKey = "";
+        photoCtx.fillStyle = "#111";
+        photoCtx.fillRect(0, 0, width, height);
+        depthPixels = null;
+        placed = paintFrame(photoCtx, view.image, view.fitMode, view.panX, view.panY, view.zoom, width, height, view.stereoPack, view.stereoEye, view.viewRoll);
+        gradeRect(photoCtx, placed.x, placed.y, placed.w, placed.h, view.grade);
+        if (needDepth && view.depth) {
+          depthCtx.fillStyle = "#000";
+          depthCtx.fillRect(0, 0, width, height);
+          paintFrame(depthCtx, view.depth, view.fitMode, view.panX, view.panY, view.zoom, width, height, view.stereoPack, view.stereoEye, view.viewRoll);
+          depthPixels = depthCtx.getImageData(0, 0, width, height).data;
+        }
+      }
+      const nextLayers = layerSignature(view.layers, view.fontTick, view.imageTick);
+      if (nextLayers !== layerKey || drawingsStale) {
+        const contentChanged = nextLayers !== layerKey;
+        layerKey = nextLayers;
+        drawingsStale = false;
+        drawingCtx.clearRect(0, 0, width, height);
+        for (const layer of layersInDepthOrder(view.layers)) {
+          if (!layer.enabled) continue;
+          const x = layer.x * width;
+          const y = layer.y * height;
+          const w = layer.w * width;
+          const h = layer.h * height;
+          if (depthPixels) {
+            drawCoveredLayer(drawingCtx, scratch, layer, x, y, w, h, height, depthPixels);
+            continue;
+          }
+          spin(drawingCtx, x, y, w, h, layer.rotation || 0, () => {
+            drawingCtx.globalAlpha = layer.opacity;
+            if (layer.kind === "image") {
+              const picture = layer.image_url ? peekLayerImage(layer.image_url) : null;
+              if (picture) drawLayerImage(drawingCtx, layer, picture, x, y, w, h);
+              return;
+            }
+            drawingCtx.fillStyle = layer.color;
+            if (layer.kind === "text") drawLayerText(drawingCtx, layer, x, y, w, h, height);
+            else drawLayerBox(drawingCtx, x, y, w, h, layer.radius || 0);
+          });
+        }
+        if (contentChanged) {
+          const missing = view.layers
+            .filter((layer) => layer.kind === "text" && layer.enabled && layer.text.trim())
+            .map((layer) => layerFont(layer, height))
+            .filter((spec) => !document.fonts.check(spec));
+          void loadLayerFonts().then((rows) => {
+            if (alive && rows.length !== paintedFonts.current) {
+              paintedFonts.current = rows.length;
+              setFontTick((value) => value + 1);
+            }
+          });
+          if (missing.length) {
+            void Promise.allSettled(missing.map((spec) => document.fonts.load(spec))).then(() => {
+              if (alive && missing.some((spec) => document.fonts.check(spec))) setFontTick((value) => value + 1);
+            });
           }
         }
-        maskCtx.putImageData(band, 0, 0);
+      }
+      const regions = view.depthRegions;
+      const nextOwners = regions.length ? ownerSignature(regions) : "";
+      if (nextOwners !== ownerKey) {
+        ownerKey = nextOwners;
+        if (regions.length) fillOwnerMap(owners, width, height, regions);
+        focusKey = "";
+      }
+      const nextFocus = focusSignature(view);
+      if (nextFocus !== focusKey) {
+        focusKey = nextFocus;
+        if (view.showFocus && depthPixels) {
+          band.data.fill(0);
+          paintFocusBand(band, depthPixels, width, height, placed, view.focus, regions, regions.length ? owners : null);
+          maskCtx.putImageData(band, 0, 0);
+        }
+      }
+      const nextComposite = `${pictureStamp}|${layerKey}|${ownerKey}|${focusKey}|${view.activeLayer ?? ""}|${view.activeDepth ?? ""}`;
+      if (nextComposite === compositeKey) return;
+      compositeKey = nextComposite;
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(photo, 0, 0);
+      if (view.showFocus && depthPixels) {
         ctx.save();
         ctx.filter = "blur(4px)";
         ctx.drawImage(mask, 0, 0);
         ctx.restore();
       }
-    }
-    for (const layer of layersInDepthOrder(layers)) {
-      if (!layer.enabled) continue;
-      const x = layer.x * width;
-      const y = layer.y * height;
-      const w = layer.w * width;
-      const h = layer.h * height;
-      if (depthPixels) {
-        drawCoveredLayer(ctx, layer, x, y, w, h, height, depthPixels);
-        continue;
+      ctx.drawImage(drawings, 0, 0);
+      const selected = view.activeLayer === null ? undefined : view.layers[view.activeLayer];
+      const selectedDepth = view.activeLayer !== null || view.activeDepth === null ? undefined : regions[view.activeDepth];
+      paintHandle(ctx, selectedDepth, width, height);
+      if (selected) {
+        const x = selected.x * width;
+        const y = selected.y * height;
+        const w = selected.w * width;
+        const h = selected.h * height;
+        const handle = Math.max(width * 0.045, 14);
+        spin(ctx, x, y, w, h, selected.rotation || 0, () => {
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 2;
+          ctx.setLineDash([8, 6]);
+          ctx.strokeRect(x, y, w, h);
+          ctx.setLineDash([]);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(x + w - handle, y + h - handle, handle, handle);
+        });
       }
-      spin(ctx, x, y, w, h, layer.rotation || 0, () => {
-        ctx.globalAlpha = layer.opacity;
-        if (layer.kind === "image") {
-          const picture = layer.image_url ? peekLayerImage(layer.image_url) : null;
-          if (picture) drawLayerImage(ctx, layer, picture, x, y, w, h);
-          return;
-        }
-        ctx.fillStyle = layer.color;
-        if (layer.kind === "text") {
-          drawLayerText(ctx, layer, x, y, w, h, height);
-        } else {
-          drawLayerBox(ctx, x, y, w, h, layer.radius || 0);
-        }
-      });
-    }
-    const selected = activeLayer === null ? undefined : layers[activeLayer];
-    if (selected) {
-      const x = selected.x * width;
-      const y = selected.y * height;
-      const w = selected.w * width;
-      const h = selected.h * height;
-      const handle = Math.max(width * 0.045, 14);
-      spin(ctx, x, y, w, h, selected.rotation || 0, () => {
-        ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = 2;
-        ctx.setLineDash([8, 6]);
-        ctx.strokeRect(x, y, w, h);
-        ctx.setLineDash([]);
-        ctx.fillStyle = "#ffffff";
-        ctx.fillRect(x + w - handle, y + h - handle, handle, handle);
-      });
-    }
-    const missing = layers
-      .filter((layer) => layer.kind === "text" && layer.enabled && layer.text.trim())
-      .map((layer) => layerFont(layer, height))
-      .filter((spec) => !document.fonts.check(spec));
-    let cancel = false;
-    void loadLayerFonts().then((rows) => {
-      if (!cancel && rows.length !== paintedFonts.current) {
-        paintedFonts.current = rows.length;
-        setFontTick((value) => value + 1);
-      }
-    });
-    if (missing.length) {
-      void Promise.allSettled(missing.map((spec) => document.fonts.load(spec))).then(() => {
-        if (!cancel && missing.some((spec) => document.fonts.check(spec))) setFontTick((value) => value + 1);
-      });
-    }
-    return () => {
-      cancel = true;
     };
-  }, [image, depth, fitMode, panX, panY, zoom, focus, showFocus, stereoPack, stereoEye, viewRoll, grade.brightness, grade.contrast, grade.saturation, grade.warmth, grade.tint, grade.hue, layers, activeLayer, fontTick, imageTick]);
+    const schedule = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(draw);
+    };
+    scheduleRef.current = schedule;
+    schedule();
+    return () => {
+      alive = false;
+      cancelAnimationFrame(raf);
+      scheduleRef.current = () => {};
+    };
+  }, []);
+
+  useEffect(() => {
+    scheduleRef.current();
+  });
 
   return (
     <canvas
       ref={canvasRef}
       aria-label="Photo on the Go frame"
-      style={{ touchAction: "none", cursor: activeLayer === null ? "grab" : "move" }}
+      style={{ touchAction: "none", cursor: activeLayer === null && activeDepth === null ? "grab" : "move" }}
       onPointerDown={(event) => {
         const point = pointerFraction(event.currentTarget, event.clientX, event.clientY);
         const selected = activeLayer === null ? undefined : layers[activeLayer];
+        const box = activeLayer !== null || activeDepth === null ? undefined : depthRegions[activeDepth];
         if (selected && hitsHandle(selected, point.x, point.y)) {
           drag.current = { mode: "resize", x: point.x, y: point.y, layerX: selected.x, layerY: selected.y, layerW: selected.w, layerH: selected.h, index: activeLayer! };
         } else if (selected && hitsLayer(selected, point.x, point.y)) {
           drag.current = { mode: "move", x: point.x, y: point.y, layerX: selected.x, layerY: selected.y, layerW: selected.w, layerH: selected.h, index: activeLayer! };
+        } else if (box && hitsRectHandle(box, point.x, point.y)) {
+          drag.current = { mode: "resize", x: point.x, y: point.y, layerX: box.x, layerY: box.y, layerW: box.w, layerH: box.h, index: activeDepth! };
+        } else if (box && hitsRect(box, point.x, point.y)) {
+          drag.current = { mode: "move", x: point.x, y: point.y, layerX: box.x, layerY: box.y, layerW: box.w, layerH: box.h, index: activeDepth! };
         } else {
           drag.current = { mode: "pan", x: event.clientX, y: event.clientY, panX, panY };
         }
@@ -204,18 +295,19 @@ export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showF
         const point = pointerFraction(event.currentTarget, event.clientX, event.clientY);
         const dx = point.x - current.x;
         const dy = point.y - current.y;
-        const turned = localDelta(layers[current.index]?.rotation || 0, dx, dy);
-        if (current.mode === "resize") {
-          onLayerChange(current.index, {
-            w: clampRange(current.layerW + turned.x, 0.05, 1 - current.layerX),
-            h: clampRange(current.layerH + turned.y, 0.05, 1 - current.layerY),
-          });
-          return;
-        }
-        onLayerChange(current.index, {
-          x: clampRange(current.layerX + dx, 0, 1 - current.layerW),
-          y: clampRange(current.layerY + dy, 0, 1 - current.layerH),
-        });
+        const depthDrag = activeLayer === null && activeDepth !== null;
+        const turned = localDelta(depthDrag ? 0 : layers[current.index]?.rotation || 0, dx, dy);
+        const patch = current.mode === "resize"
+          ? {
+              w: clampRange(current.layerW + turned.x, 0.05, 1 - current.layerX),
+              h: clampRange(current.layerH + turned.y, 0.05, 1 - current.layerY),
+            }
+          : {
+              x: clampRange(current.layerX + dx, 0, 1 - current.layerW),
+              y: clampRange(current.layerY + dy, 0, 1 - current.layerH),
+            };
+        if (depthDrag) onDepthChange?.(current.index, patch);
+        else onLayerChange(current.index, patch);
       }}
       onPointerUp={() => {
         drag.current = null;
@@ -224,29 +316,107 @@ export function GoCanvas({ image, depth, fitMode, panX, panY, zoom, focus, showF
   );
 }
 
-function framedDepth(
-  depth: HTMLImageElement,
-  fitMode: "cover" | "width",
-  panX: number,
-  panY: number,
-  zoom: number,
+function pictureSignature(
+  view: {
+    fitMode: string;
+    panX: number;
+    panY: number;
+    zoom: number;
+    stereoPack: string;
+    stereoEye: string;
+    viewRoll: number;
+    grade: Grade;
+  },
+  needDepth: boolean,
+) {
+  const grade = view.grade;
+  return `${view.fitMode}|${view.panX}|${view.panY}|${view.zoom}|${view.stereoPack}|${view.stereoEye}|${view.viewRoll}|${grade.brightness}|${grade.contrast}|${grade.saturation}|${grade.warmth}|${grade.tint}|${grade.hue}|${needDepth ? 1 : 0}`;
+}
+
+function layerSignature(layers: Layer[], fontTick: number, imageTick: number) {
+  let key = `${fontTick}|${imageTick}`;
+  for (const layer of layers) {
+    key += `|${layer.kind}|${layer.enabled ? 1 : 0}|${layer.x}|${layer.y}|${layer.w}|${layer.h}|${layer.rotation || 0}|${layer.opacity}|${layer.color}|${layer.text}|${layer.font}|${layer.bold ? 1 : 0}|${layer.italic ? 1 : 0}|${layer.align}|${layer.valign}|${layer.font_size}|${layer.depth}|${layer.radius || 0}|${layer.image_url}|${layer.fit}|${layer.asset}`;
+  }
+  return key;
+}
+
+function ownerSignature(regions: DepthRegion[]) {
+  let key = "";
+  for (const region of regions) key += `${region.x},${region.y},${region.w},${region.h};`;
+  return key;
+}
+
+function focusSignature(view: { showFocus: boolean; focus: number; depthRegions: DepthRegion[] }) {
+  let key = `${view.showFocus ? 1 : 0}|${view.focus}`;
+  for (const region of view.depthRegions) key += `|${region.focus}`;
+  return key;
+}
+
+function paintFocusBand(
+  band: ImageData,
+  depthPixels: Uint8ClampedArray,
   width: number,
   height: number,
-  pack: "" | "lr" | "tb",
-  eye: "" | "lr" | "rl",
-  roll: number,
-): Uint8ClampedArray | null {
-  const sample = document.createElement("canvas");
-  sample.width = width;
-  sample.height = height;
-  const sampleCtx = sample.getContext("2d", { willReadFrequently: true });
-  if (!sampleCtx) return null;
-  paintFrame(sampleCtx, depth, fitMode, panX, panY, zoom, width, height, pack, eye, roll);
-  return sampleCtx.getImageData(0, 0, width, height).data;
+  placed: { x: number; y: number; w: number; h: number },
+  focus: number,
+  regions: DepthRegion[],
+  owners: Int16Array | null,
+) {
+  const left = Math.max(0, Math.floor(placed.x));
+  const top = Math.max(0, Math.floor(placed.y));
+  const right = Math.min(width, Math.ceil(placed.x + placed.w));
+  const bottom = Math.min(height, Math.ceil(placed.y + placed.h));
+  const core = 0.018;
+  const edge = 0.05;
+  const span = edge - core;
+  const baseColor = focusRgb(focus);
+  const colors = regions.map((region) => focusRgb(region.focus));
+  const focuses = regions.map((region) => region.focus);
+  const data = band.data;
+  for (let y = top; y < bottom; y += 1) {
+    const row = y * width;
+    for (let x = left; x < right; x += 1) {
+      const i = (row + x) * 4;
+      const owner = owners ? owners[row + x] : -1;
+      const layerFocus = owner < 0 ? focus : focuses[owner];
+      const distance = Math.abs(depthPixels[i] / 255 - layerFocus);
+      if (distance >= edge) continue;
+      const fadeSpan = distance <= core ? 1 : 1 - (distance - core) / span;
+      const fade = fadeSpan * fadeSpan * (3 - 2 * fadeSpan);
+      const color = owner < 0 ? baseColor : colors[owner];
+      data[i] = color[0];
+      data[i + 1] = color[1];
+      data[i + 2] = color[2];
+      data[i + 3] = Math.round(200 * fade);
+    }
+  }
+}
+
+function paintHandle(
+  ctx: CanvasRenderingContext2D,
+  box: { x: number; y: number; w: number; h: number } | undefined,
+  width: number,
+  height: number,
+) {
+  if (!box) return;
+  const x = box.x * width;
+  const y = box.y * height;
+  const w = box.w * width;
+  const h = box.h * height;
+  const handle = Math.max(width * 0.045, 14);
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 2;
+  ctx.setLineDash([8, 6]);
+  ctx.strokeRect(x, y, w, h);
+  ctx.setLineDash([]);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(x + w - handle, y + h - handle, handle, handle);
 }
 
 function drawCoveredLayer(
   ctx: CanvasRenderingContext2D,
+  scratch: HTMLCanvasElement,
   layer: Layer,
   x: number,
   y: number,
@@ -255,11 +425,9 @@ function drawCoveredLayer(
   frameHeight: number,
   depthPixels: Uint8ClampedArray,
 ) {
-  const scratch = document.createElement("canvas");
-  scratch.width = ctx.canvas.width;
-  scratch.height = ctx.canvas.height;
   const layerCtx = scratch.getContext("2d", { willReadFrequently: true });
   if (!layerCtx) return;
+  layerCtx.clearRect(0, 0, scratch.width, scratch.height);
   spin(layerCtx, x, y, w, h, layer.rotation || 0, () => {
     layerCtx.globalAlpha = layer.opacity;
     if (layer.kind === "image") {
@@ -330,6 +498,15 @@ function localDelta(degrees: number, dx: number, dy: number) {
   const cos = Math.cos(radians);
   const sin = Math.sin(radians);
   return { x: dx * cos + dy * sin, y: -dx * sin + dy * cos };
+}
+
+function hitsRect(box: { x: number; y: number; w: number; h: number }, x: number, y: number) {
+  return x >= box.x && y >= box.y && x <= box.x + box.w && y <= box.y + box.h;
+}
+
+function hitsRectHandle(box: { x: number; y: number; w: number; h: number }, x: number, y: number) {
+  const size = 0.06;
+  return x >= box.x + box.w - size && y >= box.y + box.h - size && x <= box.x + box.w + 0.02 && y <= box.y + box.h + 0.02;
 }
 
 function hitsLayer(layer: Layer, x: number, y: number) {

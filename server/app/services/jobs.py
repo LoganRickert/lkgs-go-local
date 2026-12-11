@@ -15,7 +15,7 @@ from app.models import Job, Photo
 from app.services.framing import subject_focus
 from app.services.hashing import settings_hash
 from app.services.library_store import photo_dir, refresh_hash
-from app.services.quilt import disparity_reach, load_rgb, render_photo, write_thumbnail
+from app.services.quilt import load_rgb, render_photo, write_thumbnail
 
 _workers: list[threading.Thread] = []
 _stop = threading.Event()
@@ -429,8 +429,14 @@ def _raft_view(session: Session, photo: Photo) -> dict:
 
     preset_key = "video_preset" if photo.media_type == "video" else "output_preset"
     layout = preset_layout(str(get_value(session, preset_key)))
-    focus = float(photo.focus)
-    reach = disparity_reach(focus, float(photo.depth_scale), float(getattr(photo, "depth_ease", 0) or 0))
+    from app.services.depth_regions import largest_reach, regions_of
+
+    reach = largest_reach(
+        float(photo.focus),
+        float(photo.depth_scale),
+        float(getattr(photo, "depth_ease", 0) or 0),
+        regions_of(photo),
+    )
     return {
         "fit_mode": photo.fit_mode or "cover",
         "pan_x": float(photo.pan_x),

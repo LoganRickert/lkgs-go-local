@@ -155,6 +155,27 @@ def test_apply_updates_only_saved_steps_in_that_direction():
     untouched = apply_checked(tracks, 3, checked, "all")
     assert [row["time"] for row in untouched] == [0, 2, 5]
     assert [row["framing"]["focus"] for row in untouched] == [0.8, 0.8, 0.8]
+    mixed = [
+        {"time": 0, "framing": {"focus": 0.1}, "layers": {"7": {"font_size": 0.08}}, "regions": {"5": {"focus": 0.2}}},
+        {"time": 1, "framing": {"zoom": 2}, "layers": {"7": {"text": "A"}}, "regions": {}},
+        {"time": 2, "framing": {"focus": 0.4}, "layers": {}, "regions": {"5": {"x": 0.1}}},
+    ]
+    copied = apply_checked(
+        mixed,
+        9,
+        {"framing": {"focus": 0.8}, "layers": {"7": {"font_size": 0.2, "text": "B"}}, "regions": {"5": {"focus": 0.9}}},
+        "all",
+    )
+    assert [row["time"] for row in copied] == [0, 1, 2]
+    assert copied[0]["framing"]["focus"] == 0.8
+    assert copied[0]["layers"]["7"] == {"font_size": 0.2}
+    assert copied[0]["regions"]["5"]["focus"] == 0.9
+    assert copied[1]["framing"] == {"zoom": 2}
+    assert copied[1]["layers"]["7"] == {"text": "B"}
+    assert "font_size" not in copied[1]["layers"]["7"]
+    assert copied[1]["regions"] == {}
+    assert "focus" not in copied[2]["regions"]["5"]
+    assert copied[2]["framing"]["focus"] == 0.8
 
 
 def test_a_kind_only_in_the_field_list_blends_and_holds():
