@@ -251,6 +251,42 @@ def test_quilt_preview_is_the_middle_tile():
     tile = Image.open(io.BytesIO(preview.content))
     assert tile.size == (10, 10)
     assert tile.getpixel((0, 0)) == (10, 20, 30)
+    thumb = client.get(f"/api/photos/{uploaded.json()['id']}/thumb")
+    assert thumb.status_code == 200, thumb.text
+    stored = Image.open(io.BytesIO(thumb.content))
+    assert stored.size == (10, 10)
+    assert stored.getpixel((0, 0)) == (10, 20, 30)
+
+
+def test_whole_sheet_quilt_thumbnail_is_rewritten_to_one_tile():
+    import json
+
+    app = create_app()
+    client = TestClient(app)
+    sheet = Image.new("RGB", (40, 20), (0, 0, 0))
+    sheet.paste(Image.new("RGB", (10, 10), (10, 20, 30)), (10, 0))
+    raw = io.BytesIO()
+    sheet.save(raw, format="PNG")
+    side = json.dumps({"quilt_settings": {"viewX": 4, "viewY": 2, "viewTotal": 8}})
+    uploaded = client.post(
+        "/api/photos/quilt",
+        files={
+            "image": ("sheet.png", raw.getvalue(), "image/png"),
+            "sidecar": ("sheet.json", side.encode(), "application/json"),
+        },
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    photo_id = uploaded.json()["id"]
+    folder = app.state.settings.library_dir / str(photo_id)
+    sheet.save(folder / "thumb.jpg", format="JPEG", quality=80)
+    listed = client.get("/api/photos")
+    assert listed.status_code == 200, listed.text
+    match = next(photo for photo in listed.json() if photo["id"] == photo_id)
+    thumb = client.get(match["thumb_url"])
+    assert thumb.status_code == 200, thumb.text
+    stored = Image.open(io.BytesIO(thumb.content))
+    assert stored.size == (10, 10)
+    assert stored.getpixel((0, 0)) == (10, 20, 30)
 
 
 def test_generic_quilt_downloads_as_the_image():
@@ -286,6 +322,190 @@ def test_generic_quilt_downloads_as_the_image():
         names = archive.namelist()
     assert any(name.endswith(".png") for name in names)
     assert any(name.endswith(".json") for name in names)
+
+
+def test_weaved_upload_keeps_its_pixels_and_is_named_by_size():
+    app = create_app()
+    client = TestClient(app)
+    raw = io.BytesIO()
+    picture = Image.new("RGB", (40, 80), (12, 34, 56))
+    picture.paste((200, 10, 10), (0, 0, 40, 40))
+    picture.save(raw, format="PNG")
+    uploaded = client.post("/api/photos/weaved", files={"image": ("panel.png", raw.getvalue(), "image/png")})
+    assert uploaded.status_code == 200, uploaded.text
+    body = uploaded.json()
+    assert body["media_type"] == "weaved"
+    assert body["has_quilt"] is True
+    photo_id = body["id"]
+    folder = app.state.settings.library_dir / str(photo_id)
+    assert (folder / "source.png").is_file()
+    assert not list(folder.glob("*.json"))
+    assert (folder / "source.png").read_bytes() == raw.getvalue()
+    stored = Image.open(folder / "source.png")
+    assert stored.size == (40, 80)
+    assert stored.getpixel((0, 0)) == (200, 10, 10)
+    assert stored.getpixel((0, 79)) == (12, 34, 56)
+    thumb = Image.open(folder / "thumb.jpg")
+    assert thumb.size == (40, 80)
+    refused = client.post(f"/api/photos/{photo_id}/retry")
+    assert refused.status_code == 400, refused.text
+
+    from app.models import Photo
+    from app.services.publish import _display_basename, _item_basename, _solo_basename
+
+    session = app.state.session_factory()
+    photo = session.get(Photo, photo_id)
+    assert photo is not None
+    assert _display_basename(photo) == "display_40x80.png"
+    playlist_name, _, _ = _item_basename(photo, 0, 0, session)
+    assert playlist_name == "display_001_40x80.png"
+    photo.unique_on_device = True
+    unique = _solo_basename(session, photo, still=False)
+    assert unique.endswith("_40x80.png")
+    assert "_qs" not in unique
+    session.close()
+
+
+def test_weaved_jpeg_is_sent_as_the_uploaded_jpeg(monkeypatch):
+    from app.models import Device, Photo
+    from app.services.jobs import enqueue
+    from app.services.protocol import DeviceReply
+    from app.services.publish import _display_basename, publish_single
+
+    sent: list[str] = []
+
+    class FakeClient:
+        def __init__(self, ip: str, timeout: float = 8.0) -> None:
+            self.ip = ip
+
+        def getm(self, url: str) -> DeviceReply:
+            sent.append(url.rsplit("/", 1)[-1])
+            return DeviceReply({"ack": 0})
+
+        def call(self, cmd: str, val=None) -> DeviceReply:
+            return DeviceReply({"ack": 0})
+
+    monkeypatch.setattr("app.services.publish.GoClient", FakeClient)
+    monkeypatch.setattr("app.services.publish.wait_for_fetch", lambda *args, **kwargs: True)
+    monkeypatch.setattr("app.services.publish._pause", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.services.publish._wait_ready", lambda *args, **kwargs: None)
+
+    app = create_app()
+    client = TestClient(app)
+    raw = io.BytesIO()
+    picture = Image.new("RGB", (40, 80), (12, 34, 56))
+    picture.paste((200, 10, 10), (0, 0, 40, 40))
+    picture.save(raw, format="JPEG", quality=95)
+    uploaded = client.post("/api/photos/weaved", files={"image": ("panel.jpg", raw.getvalue(), "image/jpeg")})
+    assert uploaded.status_code == 200, uploaded.text
+    photo_id = uploaded.json()["id"]
+    folder = app.state.settings.library_dir / str(photo_id)
+    stored = Image.open(folder / "source.jpg")
+    assert stored.format == "JPEG"
+    assert stored.getpixel((2, 2))[0] > 150
+    assert stored.getpixel((2, 77))[2] > 40
+
+    session = app.state.session_factory()
+    photo = session.get(Photo, photo_id)
+    assert photo is not None
+    assert _display_basename(photo) == "display_40x80.jpg"
+    device = Device(ip="10.0.0.2", label="Solo")
+    session.add(device)
+    session.flush()
+    sync = enqueue(
+        session,
+        "display",
+        photo_id=photo_id,
+        device_id=device.id,
+        force=False,
+        skip_deck=True,
+        message="Queued",
+    )
+    publish_single(session, app.state.settings, sync)
+    assert sent == ["display_40x80.jpg"]
+    published = Image.open(app.state.settings.publish_dir / "display_40x80.jpg")
+    assert published.format == "JPEG"
+    assert published.getpixel((2, 2))[0] > 150
+    assert published.getpixel((2, 77))[2] > 40
+    kept = Image.open(folder / "source.jpg")
+    assert kept.getpixel((2, 2))[0] > 150
+    sync.status = "done"
+    session.commit()
+    session.close()
+
+
+def test_weaved_display_does_not_upload_a_sidecar(monkeypatch):
+    from app.models import Device
+    from app.services.decks import DECK_NAME
+    from app.services.jobs import enqueue
+    from app.services.protocol import DeviceReply
+    from app.services.publish import publish_single
+
+    sent: list[str] = []
+
+    class FakeClient:
+        def __init__(self, ip: str, timeout: float = 8.0) -> None:
+            self.ip = ip
+
+        def getm(self, url: str) -> DeviceReply:
+            sent.append(url.rsplit("/", 1)[-1])
+            return DeviceReply({"ack": 0})
+
+        def call(self, cmd: str, val=None) -> DeviceReply:
+            return DeviceReply({"ack": 0})
+
+    monkeypatch.setattr("app.services.publish.GoClient", FakeClient)
+    monkeypatch.setattr("app.services.publish.wait_for_fetch", lambda *args, **kwargs: True)
+    monkeypatch.setattr("app.services.publish._pause", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.services.publish._wait_ready", lambda *args, **kwargs: None)
+
+    app = create_app()
+    client = TestClient(app)
+    raw = io.BytesIO()
+    picture = Image.new("RGB", (40, 80), (12, 34, 56))
+    picture.paste((200, 10, 10), (0, 0, 40, 40))
+    picture.save(raw, format="PNG")
+    uploaded = client.post("/api/photos/weaved", files={"image": ("panel.png", raw.getvalue(), "image/png")})
+    assert uploaded.status_code == 200, uploaded.text
+    photo_id = uploaded.json()["id"]
+    session = app.state.session_factory()
+    device = Device(ip="10.0.0.2", label="Solo")
+    session.add(device)
+    session.flush()
+    sync = enqueue(
+        session,
+        "display",
+        photo_id=photo_id,
+        device_id=device.id,
+        force=False,
+        skip_deck=True,
+        message="Queued",
+    )
+    publish_single(session, app.state.settings, sync)
+    assert sent == ["display_40x80.png"]
+    assert not (app.state.settings.publish_dir / "display_40x80.png.json").exists()
+    sent_image = Image.open(app.state.settings.publish_dir / "display_40x80.png")
+    assert sent_image.getpixel((0, 0)) == (200, 10, 10)
+    assert sent_image.getpixel((0, 79)) == (12, 34, 56)
+    kept = Image.open(app.state.settings.library_dir / str(photo_id) / "source.png")
+    assert kept.getpixel((0, 0)) == (200, 10, 10)
+    sync.status = "done"
+    sent.clear()
+    show = enqueue(
+        session,
+        "display",
+        photo_id=photo_id,
+        device_id=device.id,
+        force=True,
+        skip_deck=False,
+        deck_only=True,
+        message="Queued",
+    )
+    publish_single(session, app.state.settings, show)
+    assert sent == [DECK_NAME]
+    show.status = "done"
+    session.commit()
+    session.close()
 
 
 def test_quilt_without_sidecar_gets_the_go_description():
@@ -1974,4 +2194,55 @@ def test_sync_currently_playing_uploads_only_that_file(monkeypatch):
     pin = json.loads((settings.publish_dir / TOOLKIT_NAME).read_text(encoding="utf-8"))
     assert pin["playlists"] == [{"title": "Go Playlist", "path": DECK_ON_DEVICE}]
     assert job.message == "currentlyPlaying is on the device"
+    session.close()
+
+
+def test_sync_capture_uploads_only_a_deck_for_capture_jpg(monkeypatch):
+    import json
+
+    from app.models import Device
+    from app.services.decks import DECK_NAME
+    from app.services.jobs import enqueue
+    from app.services.protocol import DeviceReply
+    from app.services.publish import publish_capture
+
+    sent: list[str] = []
+
+    class FakeClient:
+        def __init__(self, ip: str, timeout: float = 8.0) -> None:
+            self.ip = ip
+
+        def getm(self, url: str) -> DeviceReply:
+            sent.append(url.rsplit("/", 1)[-1])
+            return DeviceReply({"ack": 0})
+
+        def call(self, cmd: str, val=None) -> DeviceReply:
+            return DeviceReply({"ack": 0})
+
+    monkeypatch.setattr("app.services.publish.GoClient", FakeClient)
+    monkeypatch.setattr("app.services.publish.wait_for_fetch", lambda *args, **kwargs: True)
+    monkeypatch.setattr("app.services.publish._pause", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.services.publish._wait_ready", lambda *args, **kwargs: None)
+
+    app = create_app()
+    settings = app.state.settings
+    session = app.state.session_factory()
+    device = Device(ip="10.0.0.4", label="Go", solo_photo_id=1, last_playlist_id=1)
+    session.add(device)
+    session.commit()
+    job = enqueue(session, "capture", device_id=device.id, message="Queued")
+    publish_capture(session, settings, job)
+    session.commit()
+    assert sent == [DECK_NAME]
+    deck = json.loads((settings.publish_dir / DECK_NAME).read_text(encoding="utf-8"))
+    assert deck["cards"] == [{
+        "type": "Graphic",
+        "path": "capture.jpg",
+        "duration_ms": 60000,
+        "transition": "HardCut",
+        "transition_duration_ms": 0,
+    }]
+    assert device.solo_photo_id is None
+    assert device.last_playlist_id is None
+    assert job.message == "Capture is on the device"
     session.close()

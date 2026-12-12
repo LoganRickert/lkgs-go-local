@@ -72,6 +72,8 @@ The script builds an image named `lkgs-local` and runs it in the foreground. Pre
 
 If you already have a quilt, use **Upload Quilt** instead of the photo drop area. It accepts a JPEG or PNG and an optional JSON sidecar, and skips depth estimation.
 
+If the picture is already woven for the panel, use **Upload Weaved File**. It accepts one or more JPEG or PNG files. The library keeps each upload as it is. Sync sends that picture with the picture size in the filename, such as `display_1440x2560.png` or `display_1440x2560.jpg`, and no `_qs` marker. A JPEG upload is sent as a JPEG.
+
 ### Videos
 
 Drop an MP4, M4V, MKV, or MOV on **Upload**. Photos in the same drop go first. A dialog asks which part of the video to keep. The server stores that clip and estimates depth for the first frame, so the editor can show focus and depth before the rest of the clip is rendered. In the editor, changing **Start** moves the preview to that second. **Frame** counts from 0 using the video frame rate in **Settings**, and a number past **End** stops there. At 24 fps, an End of 60 seconds stops at frame 1440.

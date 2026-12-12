@@ -23,6 +23,8 @@ from app.services.layers import ASSET_NAME
 from app.services.jobs import enqueue
 from app.services.library_store import (
     clear_derived,
+    crop_quilt_preview,
+    ensure_quilt_thumbnail,
     normalize_image,
     orient_upload,
     photo_dir,
@@ -32,6 +34,7 @@ from app.services.library_store import (
     turn_layers,
     turn_source,
     write_preview,
+    write_quilt_thumbnail,
 )
 
 router = APIRouter(prefix="/api/photos")
@@ -285,12 +288,53 @@ async def upload_quilt(
         side_path.write_text(json.dumps(quilt_sidecar(columns, rows, aspect), indent=2) + "\n", encoding="utf-8")
     photo.sidecar_path = str(side_path)
 
-    preview = opened.convert("RGB")
-    preview.thumbnail((180, 320))
     thumb = folder / "thumb.jpg"
-    preview.save(thumb, format="JPEG", quality=80)
+    write_quilt_thumbnail(photo, thumb)
     photo.thumb_path = str(thumb)
     photo.portrait_path = str(thumb)
+    refresh_hash(photo)
+    return photo_out(session, photo)
+
+
+@router.post("/weaved")
+async def upload_weaved(
+    image: UploadFile = File(...),
+    session: Session = Depends(require_auth),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """A panel picture that is already woven. The stored file stays the uploaded pixels."""
+
+    from app.services.settings_store import get_value
+
+    limit = int(get_value(session, "upload_max_bytes"))
+    raw = await _read_limited(image, limit)
+    suffix = Path(image.filename or "weaved.png").suffix.lower()
+    if suffix not in {".jpg", ".jpeg", ".png"}:
+        raise HTTPException(status_code=400, detail="A weaved file is a JPEG or PNG")
+    try:
+        raw, suffix = orient_upload(raw, suffix)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="That file is not an image") from exc
+    photo = Photo(
+        title=Path(image.filename or "Weaved").stem,
+        source_sha256=sha256_bytes(raw),
+        media_type="weaved",
+        depth_status="done",
+        focus=0.5,
+        depth_scale=1,
+        unique_on_device=bool(get_value(session, "default_unique_on_device")),
+    )
+    session.add(photo)
+    session.flush()
+    folder = photo_dir(settings, photo.id)
+    source = folder / f"source{suffix if suffix != '.jpeg' else '.jpg'}"
+    source.write_bytes(raw)
+    photo.source_path = str(source)
+    photo.quilt_path = str(source)
+    photo.portrait_path = str(source)
+    thumb = folder / "thumb.jpg"
+    photo.image_width, photo.image_height = write_preview(source, thumb)
+    photo.thumb_path = str(thumb)
     refresh_hash(photo)
     return photo_out(session, photo)
 
@@ -323,7 +367,7 @@ def rotate_photo(
         _queue_depth(session, photo)
         return photo_out(session, photo)
     if photo.media_type != "photo":
-        raise HTTPException(status_code=400, detail="An uploaded quilt stays in the order it was built")
+        raise HTTPException(status_code=400, detail="That upload stays as it was built")
     if body.direction not in {"cw", "ccw"}:
         raise HTTPException(status_code=400, detail="Direction must be cw or ccw")
     if not photo.source_path or not Path(photo.source_path).is_file():
@@ -491,13 +535,13 @@ def update_photo(
     if stereo_changed and photo.media_type == "video":
         _stop_video_renders(session, photo)
         _reset_video(photo)
-    if stereo_changed and photo.media_type != "quilt":
+    if stereo_changed and photo.media_type not in {"quilt", "weaved"}:
         clear_derived(photo)
-    if photo.media_type != "quilt" and (
+    if photo.media_type not in {"quilt", "weaved"} and (
         depth_source_changed or stereo_changed or pair_still_wide or _raft_aim_changed(photo, aim_before)
     ):
         _queue_depth(session, photo)
-    if photo.media_type != "quilt" and photo.portrait_path and Path(photo.portrait_path).is_file():
+    if photo.media_type not in {"quilt", "weaved"} and photo.portrait_path and Path(photo.portrait_path).is_file():
         from app.services.quilt import load_rgb, write_thumbnail
 
         destination = Path(photo.thumb_path) if photo.thumb_path else Path(photo.portrait_path).with_name("thumb.jpg")
@@ -580,7 +624,7 @@ def render_photo(
         device_id = body.device_id if body and body.device_id else None
         job = enqueue(session, "video", photo_id=photo.id, device_id=device_id, message="Queued")
         return {"job_id": job.id}
-    if photo.media_type != "quilt" and photo.depth_status != "done":
+    if photo.media_type not in {"quilt", "weaved"} and photo.depth_status != "done":
         from app.models import Job
 
         active = session.scalar(
@@ -598,6 +642,8 @@ def retry_depth(photo_id: int, session: Session = Depends(require_auth)) -> dict
     photo = _photo(session, photo_id)
     if photo.media_type == "quilt":
         raise HTTPException(status_code=400, detail="A quilt upload has no depth job")
+    if photo.media_type == "weaved":
+        raise HTTPException(status_code=400, detail="A weaved file has no depth job")
     active = session.scalar(
         select(Job).where(Job.photo_id == photo.id, Job.kind == "depth", Job.status.in_(("queued", "running")))
     )
@@ -662,22 +708,12 @@ def quilt_tile(photo_id: int, session: Session = Depends(require_auth)):
 
     from PIL import Image
 
-    from app.services.decks import center_tile, grid_from_sidecar, guess_quilt_layout
-
     photo = _photo(session, photo_id)
     path = Path(photo.quilt_path or photo.source_path or "")
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Quilt is not ready")
     image = Image.open(path)
-    columns, rows = None, None
-    if photo.sidecar_path and Path(photo.sidecar_path).is_file():
-        found = grid_from_sidecar(Path(photo.sidecar_path).read_text(encoding="utf-8"))
-        if found is not None:
-            columns, rows = found
-    if columns is None or rows is None:
-        columns, rows, _aspect = guess_quilt_layout(path.name, image.width, image.height)
-    left, top, tile_w, tile_h = center_tile(image.width, image.height, columns, rows)
-    tile = image.crop((left, top, left + tile_w, top + tile_h)).convert("RGB")
+    tile = crop_quilt_preview(image, photo, path.name).convert("RGB")
     buffer = io.BytesIO()
     tile.save(buffer, format="JPEG", quality=85)
     return Response(buffer.getvalue(), media_type="image/jpeg")
@@ -1017,6 +1053,7 @@ def download_height(photo_id: int, session: Session = Depends(require_auth)):
 @router.get("/{photo_id}/thumb")
 def thumb(photo_id: int, session: Session = Depends(require_auth)):
     photo = _photo(session, photo_id)
+    ensure_quilt_thumbnail(photo)
     return _file(photo.thumb_path or photo.portrait_path)
 
 

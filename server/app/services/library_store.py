@@ -121,15 +121,95 @@ def upright(image: Image.Image) -> Image.Image:
     return turned
 
 
+THUMB_BOX = (180, 320)
+
+
 def write_preview(source: Path, destination: Path) -> tuple[int, int]:
     """Save a small JPEG preview and return the upright width and height."""
 
     image = _flatten(upright(open_image(source)))
     width, height = image.size
     preview = image.copy()
-    preview.thumbnail((180, 320))
+    preview.thumbnail(THUMB_BOX)
     preview.save(destination, format="JPEG", quality=80)
     return width, height
+
+
+def thumbnail_size(width: int, height: int) -> tuple[int, int]:
+    """The size write_preview and quilt thumbnails save for this picture."""
+
+    preview = Image.new("RGB", (max(int(width), 1), max(int(height), 1)))
+    preview.thumbnail(THUMB_BOX)
+    return preview.size
+
+
+def quilt_layout(photo: Photo, width: int, height: int, name: str) -> tuple[int, int]:
+    """Columns and rows for an uploaded quilt."""
+
+    from app.services.decks import grid_from_sidecar, guess_quilt_layout
+
+    if photo.sidecar_path and Path(photo.sidecar_path).is_file():
+        found = grid_from_sidecar(Path(photo.sidecar_path).read_text(encoding="utf-8"))
+        if found is not None:
+            return found
+    columns, rows, _aspect = guess_quilt_layout(name, width, height)
+    return columns, rows
+
+
+def crop_quilt_preview(image: Image.Image, photo: Photo, name: str) -> Image.Image:
+    """One middle tile of a quilt, or the whole sheet when it does not divide."""
+
+    from app.services.decks import center_tile
+
+    columns, rows = quilt_layout(photo, image.width, image.height, name)
+    left, top, tile_w, tile_h = center_tile(image.width, image.height, columns, rows)
+    return image.crop((left, top, left + tile_w, top + tile_h))
+
+
+def write_quilt_thumbnail(photo: Photo, destination: Path) -> None:
+    """Save a library thumbnail from one quilt tile."""
+
+    path = Path(photo.quilt_path or photo.source_path or "")
+    if not path.is_file():
+        return
+    preview = _flatten(crop_quilt_preview(open_image(path), photo, path.name))
+    preview.thumbnail(THUMB_BOX)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    preview.save(destination, format="JPEG", quality=80)
+
+
+def ensure_quilt_thumbnail(photo: Photo) -> None:
+    """Rewrite a quilt thumbnail that still shows the whole sheet."""
+
+    if photo.media_type != "quilt":
+        return
+    path = Path(photo.quilt_path or photo.source_path or "")
+    if not path.is_file():
+        return
+    destination = Path(photo.thumb_path) if photo.thumb_path else path.with_name("thumb.jpg")
+    width = int(photo.image_width or 0)
+    height = int(photo.image_height or 0)
+    if width < 1 or height < 1:
+        with Image.open(path) as opened:
+            width, height = opened.size
+    from app.services.decks import center_tile
+
+    columns, rows = quilt_layout(photo, width, height, path.name)
+    _left, _top, tile_w, tile_h = center_tile(width, height, columns, rows)
+    expected = thumbnail_size(tile_w, tile_h)
+    if destination.is_file():
+        try:
+            with Image.open(destination) as thumb:
+                if thumb.size == expected:
+                    if photo.thumb_path != str(destination):
+                        photo.thumb_path = str(destination)
+                    return
+        except OSError:
+            pass
+    write_quilt_thumbnail(photo, destination)
+    photo.thumb_path = str(destination)
+    if not photo.portrait_path or Path(photo.portrait_path).name == destination.name:
+        photo.portrait_path = str(destination)
 
 
 def open_image(path: Path) -> Image.Image:
@@ -212,7 +292,7 @@ def refresh_display(photo: Photo) -> None:
     thumb = folder / "thumb.jpg"
     image.save(portrait, format="JPEG", quality=90)
     preview = image.copy()
-    preview.thumbnail((180, 320))
+    preview.thumbnail(THUMB_BOX)
     preview.save(thumb, format="JPEG", quality=80)
     photo.portrait_path = str(portrait)
     photo.thumb_path = str(thumb)

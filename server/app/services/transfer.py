@@ -329,7 +329,7 @@ def _photo_from_zip(
         view_roll=_view_roll(raw),
         unique_on_device=bool(raw.get("unique_on_device")),
         output_format=raw.get("output_format"),
-        depth_status="done" if raw.get("media_type") == "quilt" else "queued",
+        depth_status="done" if raw.get("media_type") in {"quilt", "weaved"} else "queued",
         audio_gain_db=min(max(float(raw.get("audio_gain_db") if raw.get("audio_gain_db") is not None else -25), -60.0), 10.0),
     )
     session.add(photo)
@@ -365,7 +365,7 @@ def _photo_from_zip(
     _take_layer_files(archive, source_name, folder, raw.get("layers") or [])
     _apply_keyframes(session, photo, raw)
     photo.settings_hash = settings_hash(photo, list(photo.layers))
-    if photo.depth_status != "done" and photo.media_type != "quilt":
+    if photo.depth_status != "done" and photo.media_type not in {"quilt", "weaved"}:
         from app.services.jobs import enqueue
 
         enqueue(session, "depth", photo_id=photo.id, message="Queued")

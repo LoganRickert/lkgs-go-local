@@ -12,7 +12,10 @@ function libraryQuery(show: string): { unique: string; kind: string } {
 }
 
 function itemLabel(photo: Photo): string {
-  return photo.media_type === "video" ? "Video" : "Photo";
+  if (photo.media_type === "video") return "Video";
+  if (photo.media_type === "weaved") return "Weaved";
+  if (photo.media_type === "quilt") return "Quilt";
+  return "Photo";
 }
 
 function emptyLibrary(show: string): string {

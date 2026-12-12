@@ -299,6 +299,41 @@ def publish_pin(session: Session, settings: Settings, job: Job) -> None:
     session.commit()
 
 
+def publish_capture(session: Session, settings: Settings, job: Job) -> None:
+    """Upload a server.deck that plays capture.jpg. The image and currentlyPlaying.json stay off this send."""
+
+    device = session.get(Device, job.device_id)
+    if device is None:
+        raise RuntimeError("device is missing")
+    document = deck_document([card("capture.jpg", 60000)])
+    _write_json(settings.publish_dir / DECK_NAME, document)
+    advertise = _advertise(session, settings, device.ip)
+    client = GoClient(device.ip, timeout=8.0)
+    _stop_if_cancelled(session, job)
+    job.message = f"Sending {DECK_NAME}"
+    session.commit()
+    url = f"http://{advertise}:{settings.port}/media/{DECK_NAME}"
+    clear_fetch(DECK_NAME)
+    reply = client.getm(url)
+    _log(session, device.id, "getm", {"name": DECK_NAME, "ack": reply.ack, "ok": reply.ok})
+    if not reply.ok:
+        raise ProtocolError(f"the Go rejected {DECK_NAME} (ack {reply.ack})")
+    _fetch_or_fail(session, job, DECK_NAME, url)
+    record = _lookup_file(session, device.id, DECK_NAME)
+    record.settings_hash = _digest(document)
+    record.photo_id = None
+    record.uploaded_at = datetime.now(timezone.utc)
+    job.message = "Waiting for the player to restart"
+    session.commit()
+    _pause(session, job, PLAYER_RESTART_SECONDS)
+    _wait_ready(client)
+    _stop_if_cancelled(session, job)
+    device.last_playlist_id = None
+    device.solo_photo_id = None
+    job.message = "Capture is on the device"
+    session.commit()
+
+
 def publish_playlist(session: Session, settings: Settings, job: Job) -> None:
     device = session.get(Device, job.device_id)
     playlist = session.get(Playlist, job.playlist_id)
@@ -514,7 +549,7 @@ def publish_photo(session: Session, settings: Settings, job: Job) -> None:
         raise RuntimeError("device or photo is missing")
     if not photo.quilt_path:
         raise RuntimeError("render the quilt before syncing")
-    suffix = Path(photo.quilt_path).suffix.lower() or ".jpg"
+    suffix = _send_suffix(photo)
     basename = ensure_basename(session, photo, suffix, _weave_marker(photo))
     _place(settings, photo.quilt_path, basename, upside_down=device.orientation == "upside_down")
     if photo.sidecar_path:
@@ -560,19 +595,29 @@ def _solo_basename(session: Session, photo: Photo, *, still: bool, sidecar: Path
 
     if photo.unique_on_device:
         marker = _weave_marker_path(sidecar) if still and sidecar is not None else _weave_marker(photo)
-        if not marker:
+        if not marker and photo.media_type != "weaved":
             marker = quilt_marker()
-        suffix = ".jpg" if still else (Path(photo.quilt_path or "").suffix.lower() or ".jpg")
+        suffix = ".jpg" if still else _send_suffix(photo)
         return ensure_basename(session, photo, suffix, marker)
     if still and sidecar is not None:
         return _still_basename(sidecar)
     return _display_basename(photo)
 
 
+def _send_suffix(photo: Photo) -> str:
+    """The ending of the stored file. A weaved JPEG stays a JPEG."""
+
+    fallback = ".mp4" if photo.media_type == "video" else ".jpg"
+    suffix = Path(photo.quilt_path or "").suffix.lower() or fallback
+    if suffix == ".jpeg":
+        return ".jpg"
+    return suffix
+
+
 def _display_basename(photo: Photo) -> str:
     """Display Photo overwrites one file named display. Display Video uses display_video."""
 
-    suffix = Path(photo.quilt_path).suffix.lower() or ".jpg"
+    suffix = _send_suffix(photo)
     stem = "display_video" if photo.media_type == "video" else "display"
     return f"{apply_quilt_marker(stem, _weave_marker(photo))}{suffix}"
 
@@ -602,7 +647,7 @@ def _item_basename(
 ) -> tuple[str, int, int]:
     """Photos and videos each keep their own counter. A unique name stays on its own file."""
 
-    suffix = Path(photo.quilt_path).suffix.lower() or (".mp4" if photo.media_type == "video" else ".jpg")
+    suffix = _send_suffix(photo)
     marker = _weave_marker(photo)
     if photo.unique_on_device:
         if session is None:
@@ -694,14 +739,42 @@ def _queue_stubs(session: Session, settings: Settings, device: Device, keep: set
 
 
 def _weave_marker(photo: Photo) -> str:
-    """Read the layout from the sidecar. The filename, not those fields, makes the player weave."""
+    """Read the layout from the sidecar. The filename, not those fields, makes the player weave.
 
+    A weaved file keeps its own pixels. The name ends in the picture size,
+    width by height, such as _1440x2560. There is no qs marker.
+    """
+
+    if photo.media_type == "weaved":
+        width, height = _weaved_size(photo)
+        return f"_{width}x{height}"
     path = Path(photo.sidecar_path) if photo.sidecar_path else None
     if path is not None and path.is_file():
         found = _weave_marker_path(path)
         if found:
             return found
     return quilt_marker()
+
+
+def _weaved_size(photo: Photo) -> tuple[int, int]:
+    """Pixel size of the weaved picture, width then height."""
+
+    path = Path(photo.quilt_path or "")
+    if path.is_file():
+        try:
+            from PIL import Image
+
+            with Image.open(path) as image:
+                width, height = image.size
+            if width > 0 and height > 0:
+                return int(width), int(height)
+        except OSError:
+            pass
+    width = int(photo.image_width or 0)
+    height = int(photo.image_height or 0)
+    if width > 0 and height > 0:
+        return width, height
+    return 1, 1
 
 
 def _weave_marker_path(path: Path) -> str:

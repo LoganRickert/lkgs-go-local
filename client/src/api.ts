@@ -264,6 +264,8 @@ export const api = {
     request(`/api/devices/${id}/playback`, { method: "POST", body: JSON.stringify({ command, index }) }),
   syncCurrentlyPlaying: (id: number) =>
     request<{ job_id: number }>(`/api/devices/${id}/currently-playing`, { method: "POST" }),
+  syncCapture: (id: number) =>
+    request<{ job_id: number }>(`/api/devices/${id}/capture`, { method: "POST" }),
   deleteDevice: (id: number) => request<{ ok: boolean }>(`/api/devices/${id}`, { method: "DELETE" }),
   uploadCalibration: (id: number, file: File) => {
     const data = new FormData();
@@ -342,6 +344,11 @@ export const api = {
     data.append("image", image);
     if (sidecar) data.append("sidecar", sidecar);
     return request<Photo>("/api/photos/quilt", { method: "POST", body: data });
+  },
+  uploadWeaved: (image: File) => {
+    const data = new FormData();
+    data.append("image", image);
+    return request<Photo>("/api/photos/weaved", { method: "POST", body: data });
   },
   uploadVideo: async (
     file: File,

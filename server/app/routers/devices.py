@@ -136,6 +136,15 @@ def sync_currently_playing(device_id: int, session: Session = Depends(require_au
     return {"job_id": job.id}
 
 
+@router.post("/{device_id}/capture")
+def sync_capture(device_id: int, session: Session = Depends(require_auth)) -> dict:
+    from app.services.jobs import enqueue
+
+    device = _device(session, device_id)
+    job = enqueue(session, "capture", device_id=device.id, message="Queued")
+    return {"job_id": job.id}
+
+
 @router.post("/{device_id}/calibration")
 async def upload_calibration(
     device_id: int,

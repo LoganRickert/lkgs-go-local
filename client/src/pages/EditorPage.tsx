@@ -130,6 +130,7 @@ export function EditorPage() {
   const [phase, setPhase] = useState("");
   const [sendProgress, setSendProgress] = useState<{ sent: number; total: number } | null>(null);
   const [resumeSend, setResumeSend] = useState<{ jobId: number; message: string; sent: number; total: number } | null>(null);
+  const [localSend, setLocalSend] = useState(false);
   const [renderMessage, setRenderMessage] = useState("");
   const [renderJobId, setRenderJobId] = useState<number | null>(null);
   const [renderPhase, setRenderPhase] = useState("");
@@ -229,7 +230,10 @@ export function EditorPage() {
   }, [id, photo?.id, photo?.media_type, photo?.video_status]);
 
   useEffect(() => {
-    if (busy === "display") return;
+    if (busy === "display" || localSend) {
+      setResumeSend(null);
+      return;
+    }
     let cancel = false;
     const look = () => {
       api.jobs(true).then(async (jobs) => {
@@ -261,7 +265,7 @@ export function EditorPage() {
       cancel = true;
       window.clearInterval(timer);
     };
-  }, [id, busy]);
+  }, [id, busy, localSend]);
 
   useEffect(() => {
     if (!photo || photo.media_type !== "video") return;
@@ -456,8 +460,10 @@ export function EditorPage() {
   const zoomNow = (shown?.zoom ?? photo?.zoom ?? 1) * (photo?.fit_mode === "cover" ? framingFactor : 1);
   const screenZoom = Math.max(framingFactor, 1);
   const uploadedQuilt = photo?.media_type === "quilt";
+  const uploadedWeaved = photo?.media_type === "weaved";
+  const finishedUpload = uploadedQuilt || uploadedWeaved;
   const showVideoProgress = photo?.media_type === "video" && (photo.video_status === "rendering" || busy === "render");
-  const waiting = photo && !uploadedQuilt && photo.depth_status !== "done" && (photo.depth_status === "failed" || !showVideoProgress);
+  const waiting = photo && !finishedUpload && photo.depth_status !== "done" && (photo.depth_status === "failed" || !showVideoProgress);
   const body = useMemo(() => photo && payload(photo), [photo]);
 
   if (!photo) {
@@ -681,7 +687,7 @@ export function EditorPage() {
     setError("");
     const saved = await api.savePhoto(id, body);
     setPhoto(saved);
-    if (saved.media_type === "quilt") return "done";
+    if (saved.media_type === "quilt" || saved.media_type === "weaved") return "done";
     setPhase("Rendering");
     setStatus("Rendering");
     const job = await api.render(id);
@@ -776,6 +782,7 @@ export function EditorPage() {
     }
     setBusy("save");
     saving.current = true;
+    cancelRequested.current = false;
     try {
       const outcome = await saveAndRender();
       if (outcome === "cancelled") {
@@ -783,15 +790,26 @@ export function EditorPage() {
         setStatus("Cancelled");
         return;
       }
+      setLocalSend(true);
+      setResumeSend(null);
       const pushed = await api.pushPhoto(id);
       if (pushed.job_ids.length) {
         setPhase("Sending");
         setStatus("Sending");
+        let cancelled = false;
         for (const jobId of pushed.job_ids) {
-          await waitForJob(jobId, 360000);
+          activeJob.current = jobId;
+          const outcome = await waitForJob(jobId, 360000);
+          if (outcome === "cancelled") {
+            cancelled = true;
+            break;
+          }
         }
-        const count = pushed.job_ids.length;
-        setStatus(count === 1 ? "Sent to 1 Device" : `Sent to ${count} Devices`);
+        if (cancelled) setStatus("Cancelled");
+        else {
+          const count = pushed.job_ids.length;
+          setStatus(count === 1 ? "Sent to 1 Device" : `Sent to ${count} Devices`);
+        }
       } else {
         setStatus("Saved");
       }
@@ -801,8 +819,11 @@ export function EditorPage() {
       setStatus(message);
     } finally {
       saving.current = false;
+      activeJob.current = null;
+      setLocalSend(false);
       setBusy("");
       setPhase("");
+      setSendProgress(null);
     }
   }
 
@@ -963,10 +984,10 @@ export function EditorPage() {
 
   const sections: { id: EditorSection; label: string; icon: typeof Monitor }[] = [
     { id: "output", label: "Output", icon: Monitor },
-    ...(photo.media_type === "video" && !uploadedQuilt ? [{ id: "keyframes" as const, label: "Keyframes", icon: Film }] : []),
-    ...(!uploadedQuilt ? [{ id: "picture" as const, label: "Picture", icon: Crop }] : []),
+    ...(photo.media_type === "video" && !finishedUpload ? [{ id: "keyframes" as const, label: "Keyframes", icon: Film }] : []),
+    ...(!finishedUpload ? [{ id: "picture" as const, label: "Picture", icon: Crop }] : []),
     { id: "details", label: "Details", icon: FileText },
-    ...(!uploadedQuilt ? [{ id: "adjustments" as const, label: "Adjustments", icon: SlidersHorizontal }, { id: "layers" as const, label: "Layers", icon: Layers }] : []),
+    ...(!finishedUpload ? [{ id: "adjustments" as const, label: "Adjustments", icon: SlidersHorizontal }, { id: "layers" as const, label: "Layers", icon: Layers }] : []),
   ];
 
   function pickSheet(next: EditorSection) {
@@ -982,10 +1003,14 @@ export function EditorPage() {
     <>
       <h1 className="sr-only">Edit Photo</h1>
       <div className="editor">
-        {uploadedQuilt ? (
+        {finishedUpload ? (
           <div className="editor-stage">
             <div className="stage">
-              <img className="quilt-tile" src={`/api/photos/${id}/tile`} alt={photo.title || "Quilt preview"} />
+              <img
+                className="quilt-tile"
+                src={uploadedWeaved ? (photo.portrait_url || `/api/photos/${id}/original`) : `/api/photos/${id}/tile`}
+                alt={photo.title || (uploadedWeaved ? "Weaved preview" : "Quilt preview")}
+              />
             </div>
           </div>
         ) : (
@@ -1117,7 +1142,7 @@ export function EditorPage() {
                       <Loader2 className="spin" size={16} strokeWidth={1.75} aria-hidden="true" />
                       {phase}
                     </p>
-                    {busy === "display" && (
+                    {(busy === "display" || (localSend && phase !== "Saving")) && (
                       <button type="button" className="secondary" title="Stop this send." onClick={onCancel}>
                         Cancel
                       </button>
@@ -1131,7 +1156,7 @@ export function EditorPage() {
                   {sendProgress && <SendMeter sent={sendProgress.sent} total={sendProgress.total} />}
                 </div>
               )}
-              {busy !== "display" && resumeSend && (
+              {busy !== "display" && !localSend && resumeSend && (
                 <div className="working-stack">
                   <div className="working-row">
                     <p className="notice working" role="status">
@@ -1163,6 +1188,8 @@ export function EditorPage() {
                   title={
                     photo.media_type === "video"
                       ? "Save these settings and the first frame height map."
+                      : uploadedWeaved
+                        ? "Save the library details. The weaved file stays as it was uploaded."
                       : uploadedQuilt
                         ? "Save the library details. The quilt file stays as it was uploaded."
                         : "Save this photo and build the quilt."
@@ -1287,10 +1314,16 @@ export function EditorPage() {
                   <a
                     className="button"
                     href={`/api/photos/${id}/quilt`}
-                    title={photo.media_type === "video" ? "Download the last finished video." : "Download the quilt image. A custom sidecar is included in a zip."}
+                    title={
+                      photo.media_type === "video"
+                        ? "Download the last finished video."
+                        : uploadedWeaved
+                          ? "Download the weaved file."
+                          : "Download the quilt image. A custom sidecar is included in a zip."
+                    }
                   >
                     <Download size={20} strokeWidth={1.75} aria-hidden="true" />
-                    Download Quilt
+                    {uploadedWeaved ? "Download File" : "Download Quilt"}
                   </a>
                 )}
               </div>
@@ -1328,7 +1361,7 @@ export function EditorPage() {
             </div>
           )}
           {photo.duplicate_of && <p className="panel muted" data-section="output">Matches photo {photo.duplicate_of}</p>}
-          {photo.media_type === "video" && !uploadedQuilt && (
+          {photo.media_type === "video" && !finishedUpload && (
             <section id="keyframes-section" className={openSections.keyframes ? "panel" : "panel collapsed"} data-section="keyframes" aria-labelledby="keyframes-heading">
               <PanelHeading id="keyframes-heading" title="Keyframes" open={openSections.keyframes} onToggle={() => setOpenSections((current) => ({ ...current, keyframes: !current.keyframes }))} onHelp={() => setHelp("keyframes")} />
               <div className="fields">
@@ -1412,7 +1445,7 @@ export function EditorPage() {
               </div>
             </section>
           )}
-          {!uploadedQuilt && <section id="picture-section" className={openSections.picture ? "panel" : "panel collapsed"} data-section="picture" aria-labelledby="picture-heading">
+          {!finishedUpload && <section id="picture-section" className={openSections.picture ? "panel" : "panel collapsed"} data-section="picture" aria-labelledby="picture-heading">
             <PanelHeading id="picture-heading" title="Picture" open={openSections.picture} onToggle={() => setOpenSections((current) => ({ ...current, picture: !current.picture }))} onHelp={() => setHelp("picture")} />
             <div className="page-stack panel-keep">
             <div className="fields">
@@ -1696,7 +1729,7 @@ export function EditorPage() {
                   </label>
                 </>
               )}
-              {photo.media_type !== "quilt" && (
+              {photo.media_type !== "quilt" && photo.media_type !== "weaved" && (
                 <>
                   <button
                     type="button"
@@ -1771,7 +1804,7 @@ export function EditorPage() {
               </div>
             </div>
           </section>
-          {!uploadedQuilt && <section id="adjustments-section" className={openSections.adjustments ? "panel" : "panel collapsed"} data-section="adjustments" aria-labelledby="adjustments-heading">
+          {!finishedUpload && <section id="adjustments-section" className={openSections.adjustments ? "panel" : "panel collapsed"} data-section="adjustments" aria-labelledby="adjustments-heading">
             <PanelHeading id="adjustments-heading" title="Adjustments" open={openSections.adjustments} onToggle={() => setOpenSections((current) => ({ ...current, adjustments: !current.adjustments }))} onHelp={() => setHelp("adjustments")} />
             <div className="fields">
               {adjustmentFields.map((field) => (
@@ -1800,7 +1833,7 @@ export function EditorPage() {
               </button>
             </div>
           </section>}
-          {!uploadedQuilt && <section id="layers-section" className={openSections.layers ? "panel" : "panel collapsed"} data-section="layers" aria-labelledby="layers-heading">
+          {!finishedUpload && <section id="layers-section" className={openSections.layers ? "panel" : "panel collapsed"} data-section="layers" aria-labelledby="layers-heading">
             <PanelHeading id="layers-heading" title="Layers" open={openSections.layers} onToggle={() => setOpenSections((current) => ({ ...current, layers: !current.layers }))} onHelp={() => setHelp("layers")} />
             <div className="page-stack">
               {frame.layers.map((layer, index) => (
@@ -1879,6 +1912,7 @@ export function EditorPage() {
         section={help}
         video={photo.media_type === "video"}
         quilt={uploadedQuilt}
+        weaved={uploadedWeaved}
         stereo={photo.stereo_pack === "lr" || photo.stereo_pack === "tb"}
         vr180={image ? isVr180(image.naturalWidth, image.naturalHeight, photo.stereo_pack) : isVr180(photo.image_width, photo.image_height, photo.stereo_pack)}
         onClose={() => setHelp(null)}

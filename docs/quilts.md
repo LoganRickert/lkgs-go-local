@@ -54,7 +54,7 @@ The player weaves the sheet only when the filename contains `_qs11x6`. `viewX` a
 
 The fields the player uses to slice the image are under `quilt_settings`: `viewX`, `viewY`, `viewTotal`, `aspect`, and `invertViews`.
 
-A quilt uploaded without a sidecar is stored with this standard Go description. If the filename already contains a marker such as `_qs11x6a0.56`, that layout is used instead. A 3840 by 2160 image is stored as a 12 by 3 sheet. Saving that quilt later changes its library details and leaves the sheet and sidecar as they were uploaded. The editor preview is the middle tile when the sheet divides evenly into that grid. An odd column or row count uses the center tile. An even count uses the tile just above and to the left of the center. A file that does not divide into the grid is shown whole.
+A quilt uploaded without a sidecar is stored with this standard Go description. If the filename already contains a marker such as `_qs11x6a0.56`, that layout is used instead. A 3840 by 2160 image is stored as a 12 by 3 sheet. Saving that quilt later changes its library details and leaves the sheet and sidecar as they were uploaded. The editor preview and the library thumbnail are the middle tile when the sheet divides evenly into that grid. An odd column or row count uses the center tile. An even count uses the tile just above and to the left of the center. A file that does not divide into the grid is shown whole.
 
 ## Focus and Depth Scale
 
@@ -97,6 +97,8 @@ The default file is a JPEG at quality 70. PNG is available when the quilt should
 ## Video
 
 A still quilt is a sheet of views. The player weaves it when the filename contains `_qs11x6`. An mp4 is not woven that way. The stock player draws each frame as it is, so a sheet of tiles would show up as a grid.
+
+A weaved upload stays as it was uploaded. The weaved picker accepts one or more JPEG or PNG files. Sync and playlist sends copy that picture to the Go without flipping it. A JPEG upload is sent as a JPEG. The name uses the picture size, width by height, and no `_qs` marker. A 1440 by 2560 PNG is `display_1440x2560.png`. A 1440 by 2560 JPEG is `display_1440x2560.jpg`. No sidecar is uploaded. The library thumbnail is the uploaded file.
 
 Each rendered frame is already a lenticular picture of the panel: 1440 pixels wide and 2304 pixels tall, H.264, `yuv420p`. The width matches the panel so the color columns line up. The player stretches the height to 2560. A frame 2560 pixels tall does not start on this Go. The filename can still contain `_qs11x6`. The video player ignores that marker. The file is x264, Main profile, with no B-frames and a keyframe every second. If the Go drops a frame, it can start clean on the next second.
 

@@ -112,7 +112,7 @@ export function DevicePage() {
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [playlistId, setPlaylistId] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
-  const [sending, setSending] = useState<"" | "play" | "sync" | "pin">("");
+  const [sending, setSending] = useState<"" | "play" | "sync" | "pin" | "capture">("");
   const [sendWhere, setSendWhere] = useState<"" | "pin" | "playlist">("");
   const [sendProgress, setSendProgress] = useState<{ sent: number; total: number } | null>(null);
   const [phase, setPhase] = useState("");
@@ -226,14 +226,23 @@ export function DevicePage() {
           >
             Sync currentlyPlaying
           </button>
-          <button type="button" onClick={() => send("play", "Playing")}>Play</button>
+          <button
+            type="button"
+            title="Upload a new server.deck that plays capture.jpg. The image and currentlyPlaying.json are not uploaded."
+            onClick={() => void capture()}
+            disabled={sending !== ""}
+            aria-busy={sending === "capture"}
+          >
+            Sync Capture
+          </button>
+          <button type="button" className="secondary" onClick={() => send("play", "Playing")}>Play</button>
           <button type="button" className="secondary" onClick={() => send("pause", "Paused")}>Pause</button>
           <button type="button" className="secondary" onClick={() => send("next", "Next")}>Next</button>
           <button type="button" className="secondary" onClick={() => send("previous", "Previous")}>Previous</button>
           <button type="button" className="secondary" onClick={() => dialog.current?.showModal()}>Show Info on Device</button>
           <button type="button" className="secondary" onClick={() => rebootDialog.current?.showModal()}>Reboot</button>
         </div>
-        {sendWhere === "pin" && (sending || phase) && !sendError && (
+        {sendWhere === "pin" && (sending === "pin" || sending === "capture" || phase) && !sendError && (
           <div className="working-stack">
             <div className="working-row">
               <p className={sending ? "notice working" : "notice ok"} role="status">
@@ -442,6 +451,40 @@ export function DevicePage() {
     cancelSend.current = false;
     try {
       const job = await api.syncCurrentlyPlaying(id);
+      const outcome = await watchJob(job.job_id, (message) => {
+        setPhase(message);
+        setStatus(message);
+      }, {
+        cancelled: () => cancelSend.current,
+        alive: () => alive.current,
+        onProgress: (sent, total) => setSendProgress(total > 0 ? { sent, total } : null),
+      });
+      if (outcome === "cancelled") {
+        setPhase("Cancelled");
+        setStatus("Cancelled");
+      }
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "The send failed";
+      setSendError(message);
+      setPhase("");
+      setStatus(message);
+    } finally {
+      if (alive.current) {
+        setSending("");
+        setSendProgress(null);
+      }
+    }
+  }
+
+  async function capture() {
+    setSending("capture");
+    setSendWhere("pin");
+    setSendError("");
+    setPhase("Sending server.deck");
+    setStatus("Sending server.deck");
+    cancelSend.current = false;
+    try {
+      const job = await api.syncCapture(id);
       const outcome = await watchJob(job.job_id, (message) => {
         setPhase(message);
         setStatus(message);

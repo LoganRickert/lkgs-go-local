@@ -42,6 +42,8 @@ const JOB_KIND: Record<string, string> = {
   display: "Display",
   sync: "Sync",
   publish: "Publish",
+  pin: "Sync currentlyPlaying",
+  capture: "Sync Capture",
 };
 
 function jobHeading(job: Job): string {

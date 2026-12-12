@@ -22,8 +22,8 @@ _stop = threading.Event()
 _depth_lock = threading.Lock()
 
 RENDER_KINDS = ("depth", "quilt", "video")
-DEVICE_KINDS = ("display", "sync", "publish", "pin")
-SEND_KINDS = ("display", "sync", "publish", "pin", "video", "depth", "quilt")
+DEVICE_KINDS = ("display", "sync", "publish", "pin", "capture")
+SEND_KINDS = ("display", "sync", "publish", "pin", "capture", "video", "depth", "quilt")
 
 
 class JobCancelled(Exception):
@@ -137,6 +137,10 @@ def run_available(
             from app.services.publish import publish_pin
 
             publish_pin(session, settings, job)
+        elif job.kind == "capture":
+            from app.services.publish import publish_capture
+
+            publish_capture(session, settings, job)
         elif job.kind == "video":
             _run_video(session, settings, job, estimator)
         else:
@@ -313,8 +317,8 @@ def _run_quilt(session: Session, settings: Settings, job: Job) -> None:
     photo = session.get(Photo, job.photo_id)
     if photo is None:
         raise RuntimeError("photo is missing")
-    if photo.media_type == "quilt":
-        job.message = "Quilt ready"
+    if photo.media_type in {"quilt", "weaved"}:
+        job.message = "Quilt ready" if photo.media_type == "quilt" else "Weaved file ready"
         session.commit()
         return
     if photo.depth_status != "done":

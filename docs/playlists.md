@@ -1,6 +1,6 @@
 # Playlists
 
-The player loads one deck. This server writes that deck to `/LKG/server.deck`. Sync currentlyPlaying on the device page pins it with `/LKG/currentlyPlaying.json`. Play, Sync, and the editor buttons do not upload that pin.
+The player loads one deck. This server writes that deck to `/LKG/server.deck`. Sync currentlyPlaying on the device page pins it with `/LKG/currentlyPlaying.json`. Sync Capture on the device page uploads a `server.deck` whose only card is `capture.jpg`. That send does not upload `capture.jpg` or `currentlyPlaying.json`. Play, Sync, and the editor buttons do not upload that pin.
 
 ## Toolkit
 

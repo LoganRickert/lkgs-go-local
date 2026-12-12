@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Activity, DepthRegion, Device, Job, Layer, Photo, Playlist, PlaylistItem
 from app.services.lenticular import calibration_serial
-from app.services.library_store import parse_tags
+from app.services.library_store import ensure_quilt_thumbnail, parse_tags
 from app.services.publish import transfer_progress
 
 
@@ -85,6 +85,7 @@ def layer_out(layer: Layer) -> dict:
 
 
 def photo_out(session: Session, photo: Photo, duplicate_of: int | None = None) -> dict:
+    ensure_quilt_thumbnail(photo)
     position = None
     if photo.depth_status == "queued":
         job = session.scalar(
@@ -226,6 +227,8 @@ def playlist_out(session: Session, playlist: Playlist, with_items: bool = False)
 
 def _cover(item: PlaylistItem) -> dict:
     photo = item.photo
+    if photo is not None:
+        ensure_quilt_thumbnail(photo)
     thumb = _media_url(photo.id, "thumb", photo.thumb_path) if photo is not None else None
     return {"title": photo.title if photo is not None else "Photo", "thumb_url": thumb}
 

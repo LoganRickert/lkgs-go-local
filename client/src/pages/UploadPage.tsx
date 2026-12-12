@@ -1,4 +1,4 @@
-import { Aperture, FileImage, FileJson, FolderOpen, Image as ImageIcon, ImageDown, ImagePlus, Layers, ListMusic, Loader2, Smartphone, Upload } from "lucide-react";
+import { Aperture, Blend, FileImage, FileJson, FolderOpen, Image as ImageIcon, ImageDown, ImagePlus, Layers, ListMusic, Loader2, Smartphone, Upload } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, AuthError, type Photo, type Playlist } from "../api";
@@ -16,6 +16,7 @@ export function UploadPage() {
   const [progress, setProgress] = useState<{ done: number; total: number; fraction: number } | null>(null);
   const [error, setError] = useState("");
   const [quiltName, setQuiltName] = useState("");
+  const [weavedFiles, setWeavedFiles] = useState<File[]>([]);
   const [sidecarName, setSidecarName] = useState("");
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [playlistChoice, setPlaylistChoice] = useState("");
@@ -119,6 +120,38 @@ export function UploadPage() {
       sending.current = false;
       setBusy(false);
       setProgress(null);
+    }
+  }
+
+  async function uploadWeaves(files: File[]) {
+    if (!files.length || sending.current) return;
+    sending.current = true;
+    setBusy(true);
+    setError("");
+    setStatus(`Uploading 1 of ${files.length}`);
+    const uploaded: Photo[] = [];
+    const failed: string[] = [];
+    try {
+      for (let index = 0; index < files.length; index += 1) {
+        const file = files[index];
+        setStatus(`Uploading ${index + 1} of ${files.length}`);
+        try {
+          uploaded.push(await api.uploadWeaved(file));
+        } catch (reason) {
+          if (reason instanceof AuthError) throw reason;
+          const message = reason instanceof Error ? reason.message : "Upload failed";
+          failed.push(`${file.name}: ${message}`);
+        }
+      }
+      if (!uploaded.length) throw new Error(failed[0] || "No file was uploaded");
+      if (failed.length) setStatus(`${uploaded.length} uploaded, ${failed.length} failed`);
+      navigate(`/editor/${uploaded[0].id}`);
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "Upload failed";
+      setError(failed.length ? failed.join(" ") : message);
+      setStatus(message);
+      sending.current = false;
+      setBusy(false);
     }
   }
 
@@ -405,6 +438,38 @@ export function UploadPage() {
           <span className="button secondary">Choose File</span>
         </label>
         <button type="submit" className="secondary" disabled={!quiltName}><Upload size={18} strokeWidth={1.75} aria-hidden="true" /> Upload Quilt</button>
+      </form>
+      </section>
+      <section className="panel" aria-labelledby="upload-weaved">
+      <form
+        className="fields"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void uploadWeaves(weavedFiles);
+        }}
+      >
+        <h2 id="upload-weaved" className="with-icon"><Blend size={18} strokeWidth={1.75} aria-hidden="true" /> Weaved</h2>
+        <label className="file-pick">
+          <span className="file-pick-icon" aria-hidden="true"><ImageIcon size={18} strokeWidth={1.75} /></span>
+          <span className="file-pick-copy">
+            <span>Weaved Images</span>
+            <span className="muted">{weavedFiles.length === 0 ? "JPEG or PNG" : weavedFiles.length === 1 ? weavedFiles[0].name : `${weavedFiles.length} files`}</span>
+          </span>
+          <input
+            name="weaved"
+            type="file"
+            accept="image/jpeg,image/png"
+            className="photo-file"
+            multiple
+            disabled={busy}
+            onChange={(event) => setWeavedFiles(Array.from(event.target.files || []))}
+          />
+          <span className="button secondary">Choose Files</span>
+        </label>
+        <button type="submit" className="secondary" disabled={!weavedFiles.length || busy}>
+          <Upload size={18} strokeWidth={1.75} aria-hidden="true" />
+          {weavedFiles.length > 1 ? "Upload Weaved Files" : "Upload Weaved File"}
+        </button>
       </form>
       </section>
       </div>

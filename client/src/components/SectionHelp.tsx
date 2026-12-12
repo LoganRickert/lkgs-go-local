@@ -6,6 +6,7 @@ export type EditorSection = "output" | "keyframes" | "picture" | "details" | "ad
 type HelpFlags = {
   video: boolean;
   quilt: boolean;
+  weaved: boolean;
   stereo: boolean;
   vr180: boolean;
 };
@@ -53,6 +54,7 @@ export function EditorHelp({
   section,
   video,
   quilt,
+  weaved,
   stereo,
   vr180,
   onClose,
@@ -64,7 +66,7 @@ export function EditorHelp({
     if (section && !node.open) node.showModal();
     if (!section && node.open) node.close();
   }, [section]);
-  const topic = section ? helpTopic(section, { video, quilt, stereo, vr180 }) : null;
+  const topic = section ? helpTopic(section, { video, quilt, weaved, stereo, vr180 }) : null;
   return (
     <dialog className="dialog help" ref={dialog} aria-labelledby="editor-help-title" onClose={onClose}>
       {topic && (
@@ -111,6 +113,7 @@ function helpTopic(section: EditorSection, flags: HelpFlags): { title: string; i
 }
 
 function outputIntro(flags: HelpFlags): string {
+  if (flags.weaved) return "Save stores the library fields. The canvas shows the upload as it is. Sync sends that picture as display_ plus the picture width and height. A JPEG upload is sent as a JPEG, such as display_1440x2560.jpg.";
   if (flags.quilt) return "Save stores the library fields. The uploaded sheet stays as it is.";
   if (flags.video) return "Save stores the settings. Sync Photo and Display Photo use the current frame. Render builds the video. Sync Video sends that file. Display Video puts it on the device.";
   return "Save builds the quilt the Go shows. Sync sends that file. Display puts it on the device.";
@@ -120,7 +123,9 @@ function outputItems(flags: HelpFlags): HelpItem[] {
   const items: HelpItem[] = [
     {
       name: "Save",
-      body: flags.quilt
+      body: flags.weaved
+        ? "Writes the title, description, tags, and the other library fields. The weaved file stays as it was uploaded."
+        : flags.quilt
         ? "Writes the title, description, tags, and the other library fields. The quilt file and its sidecar stay as they were uploaded."
         : flags.video
           ? "Writes the settings and refreshes the height map of the first frame. The mp4 stays as it was. Render builds a new one. Save this item before a send. If it is already on the display, or already in the playlist that is playing, the send uploads only the new file."
@@ -154,11 +159,15 @@ function outputItems(flags: HelpFlags): HelpItem[] {
     items.push(
       {
         name: "Sync",
-        body: "Sends this image. No sidecar, deck, or playlist file is uploaded. The name is display_qs11x6a0.56, or the unique name when Unique Name on Device is on. The status shows the percent, about how long is left, and a bar fills as the file goes out. Refreshing the page keeps that bar while the Go is still downloading.",
+        body: flags.weaved
+          ? "Sends this image as it was uploaded. A JPEG upload is sent as a JPEG. No sidecar, deck, or playlist file is uploaded. The name is display_ plus the picture width and height, such as display_1440x2560.jpg. The status shows the percent, about how long is left, and a bar fills as the file goes out. Refreshing the page keeps that bar while the Go is still downloading."
+          : "Sends this image. No sidecar, deck, or playlist file is uploaded. The name is display_qs11x6a0.56, or the unique name when Unique Name on Device is on. The status shows the percent, about how long is left, and a bar fills as the file goes out. Refreshing the page keeps that bar while the Go is still downloading.",
       },
       {
         name: "Display",
-        body: "Uploads a new server.deck. The deck has one card, this photo. The photo and currentlyPlaying.json are not uploaded.",
+        body: flags.weaved
+          ? "Uploads a new server.deck. The deck has one card, this weaved file. The image, sidecar, and currentlyPlaying.json are not uploaded."
+          : "Uploads a new server.deck. The deck has one card, this photo. The photo and currentlyPlaying.json are not uploaded.",
       },
     );
   }
@@ -172,8 +181,10 @@ function outputItems(flags: HelpFlags): HelpItem[] {
       body: "Saves the file you uploaded.",
     },
     {
-      name: "Download Quilt",
-      body: flags.video
+      name: flags.weaved ? "Download File" : "Download Quilt",
+      body: flags.weaved
+        ? "Saves the weaved file."
+        : flags.video
         ? "Saves the last finished mp4. It is off while this video is rendering. When a new render is only waiting, it still saves the last finished file. There is nothing to download until the first render finishes."
         : "Saves the quilt image. When the sidecar is the standard description this app writes, that file is left out. A sidecar you uploaded that differs from that description is packed with the image in a zip.",
     },
@@ -396,7 +407,7 @@ function detailItems(flags: HelpFlags): HelpItem[] {
       body: "Saves the height map. The button stays off until that map is ready.",
     });
   }
-  if (!flags.quilt) {
+  if (!flags.quilt && !flags.weaved) {
     items.push({
       name: "Configure VR",
       body: "Opens Side by Side. Layout is Left Right or Top Down. Eye Order chooses which eye comes first. A change here saves immediately, and depth runs again. Turning Side by Side off clears that layout.",
