@@ -109,6 +109,7 @@ class PhotoIn(BaseModel):
     pan_y: float | None = None
     zoom: float | None = None
     focus: float | None = None
+    auto_focus: bool | None = None
     brightness: float | None = None
     contrast: float | None = None
     saturation: float | None = None
@@ -119,6 +120,7 @@ class PhotoIn(BaseModel):
     depth_ease: float | None = None
     depth_edge: str | None = None
     depth_source: str | None = None
+    depth_model: str | None = None
     depth_interpolate: bool | None = None
     depth_stride: int | None = None
     output_format: str | None = None
@@ -419,6 +421,8 @@ def update_photo(
         photo.zoom = max(float(body.zoom), 0.05)
     if body.focus is not None:
         photo.focus = min(max(float(body.focus), 0.0), 1.0)
+    if body.auto_focus is not None:
+        photo.auto_focus = bool(body.auto_focus)
     if body.brightness is not None:
         photo.brightness = _span(body.brightness)
     if body.contrast is not None:
@@ -454,6 +458,15 @@ def update_photo(
         if layout not in {"lr", "tb"} and (photo.depth_source or "") in {"raft", "defom"}:
             photo.depth_source = ""
     depth_source_changed = False
+    depth_model_changed = False
+    if body.depth_model is not None:
+        from app.services.settings_store import DEPTH_MODELS
+
+        chosen = body.depth_model
+        if chosen not in {"", *DEPTH_MODELS}:
+            raise HTTPException(status_code=400, detail="Depth model must be one of the models in Settings, or empty to use the default")
+        depth_model_changed = chosen != (photo.depth_model or "")
+        photo.depth_model = chosen
     if body.depth_source is not None:
         source = body.depth_source
         if source not in {"", "raft", "defom"}:
@@ -538,7 +551,11 @@ def update_photo(
     if stereo_changed and photo.media_type not in {"quilt", "weaved"}:
         clear_derived(photo)
     if photo.media_type not in {"quilt", "weaved"} and (
-        depth_source_changed or stereo_changed or pair_still_wide or _raft_aim_changed(photo, aim_before)
+        depth_source_changed
+        or depth_model_changed
+        or stereo_changed
+        or pair_still_wide
+        or _raft_aim_changed(photo, aim_before)
     ):
         _queue_depth(session, photo)
     if photo.media_type not in {"quilt", "weaved"} and photo.portrait_path and Path(photo.portrait_path).is_file():
@@ -975,6 +992,8 @@ def own_depth_preview(
         zoom=float(body.zoom or 1),
         view_roll=float(body.view_roll),
         depth_source=getattr(photo, "depth_source", "") or "",
+        depth_model=getattr(photo, "depth_model", "") or "",
+        media_type=photo.media_type,
         depth_regions=[
             SimpleNamespace(
                 x=row.x,

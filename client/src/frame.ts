@@ -102,6 +102,43 @@ export function frameSource(
   };
 }
 
+/** Median depth in the upper middle of the framed tile. Matches server subject_focus. */
+export function subjectFocus(
+  image: HTMLImageElement,
+  fitMode: string,
+  panX: number,
+  panY: number,
+  zoom: number,
+  pack = "",
+  eye = "",
+): number {
+  const width = image.naturalWidth || image.width;
+  const height = image.naturalHeight || image.height;
+  if (!width || !height) return 0.5;
+  const placed = frameSource(width, height, fitMode, panX, panY, zoom, TILE_WIDTH, TILE_HEIGHT, pack, eye);
+  const x0 = placed.srcX + placed.srcW * 0.2;
+  const x1 = placed.srcX + placed.srcW * 0.8;
+  const y0 = placed.srcY + placed.srcH * 0.18;
+  const y1 = placed.srcY + placed.srcH * 0.5;
+  const sampleW = Math.max(1, Math.min(96, Math.round(x1 - x0)));
+  const sampleH = Math.max(1, Math.min(64, Math.round(y1 - y0)));
+  const canvas = document.createElement("canvas");
+  canvas.width = sampleW;
+  canvas.height = sampleH;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!context) return 0.5;
+  context.drawImage(image, x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0), 0, 0, sampleW, sampleH);
+  const data = context.getImageData(0, 0, sampleW, sampleH).data;
+  const values: number[] = [];
+  for (let index = 0; index < data.length; index += 4) values.push(data[index] / 255);
+  if (!values.length) return 0.5;
+  values.sort((left, right) => left - right);
+  const mid = (values.length - 1) / 2;
+  const low = values[Math.floor(mid)];
+  const high = values[Math.ceil(mid)];
+  return Math.min(1, Math.max(0, (low + high) / 2));
+}
+
 /** Hue 0 at focus 0 and hue 360 at focus 1. */
 export function focusRgb(focus: number): [number, number, number] {
   const hue = Math.min(Math.max(focus, 0), 1);

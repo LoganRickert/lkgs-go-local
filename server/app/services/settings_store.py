@@ -19,6 +19,7 @@ DEFAULTS: dict[str, Any] = {
     "passphrase_hash": "",
     "upload_max_bytes": 512 * 1024 * 1024,
     "depth_model": "small",
+    "video_depth_model": "small",
     "default_depth": 75.0,
     "default_video_depth": 40.0,
     "default_depth_ease": 0.0,
@@ -37,6 +38,8 @@ MODEL_IDS = {
     "large": "depth-anything/Depth-Anything-V2-Large-hf",
 }
 
+DEPTH_MODELS = frozenset({*MODEL_IDS, "godepth_v2", "godepth_v2m"})
+
 
 def get_all(session: Session) -> dict[str, Any]:
     rows = {row.key: row.value for row in session.scalars(select(Setting))}
@@ -46,6 +49,9 @@ def get_all(session: Session) -> dict[str, Any]:
             merged[key] = _coerce(key, raw)
         else:
             merged[key] = raw
+    # A library that only had one depth model keeps that choice for videos until it is set.
+    if "video_depth_model" not in rows:
+        merged["video_depth_model"] = merged["depth_model"]
     return merged
 
 
@@ -55,6 +61,7 @@ def get_value(session: Session, key: str) -> Any:
 
 def set_values(session: Session, updates: dict[str, Any]) -> dict[str, Any]:
     current = get_all(session)
+    had_video_model = session.get(Setting, "video_depth_model") is not None
     for key, value in updates.items():
         if key not in DEFAULTS or key == "passphrase_hash":
             continue
@@ -65,6 +72,8 @@ def set_values(session: Session, updates: dict[str, Any]) -> dict[str, Any]:
             session.add(Setting(key=key, value=_dump(stored)))
         else:
             row.value = _dump(stored)
+    if not had_video_model and "video_depth_model" not in updates:
+        current["video_depth_model"] = current["depth_model"]
     session.flush()
     return public_settings(current)
 
@@ -79,6 +88,7 @@ def public_settings(values: dict[str, Any] | None = None) -> dict[str, Any]:
         "advertise_host": source["advertise_host"],
         "upload_max_bytes": int(source["upload_max_bytes"]),
         "depth_model": source["depth_model"],
+        "video_depth_model": source["video_depth_model"],
         "default_depth": float(source["default_depth"]),
         "default_video_depth": float(source["default_video_depth"]),
         "default_depth_ease": float(source["default_depth_ease"]),
@@ -165,9 +175,10 @@ def _validate(key: str, value: Any, current: dict[str, Any]) -> Any:
         if number < 1_000_000:
             raise ValueError("upload limit must be at least 1 MB")
         return number
-    if key == "depth_model":
-        if value not in MODEL_IDS:
-            raise ValueError("depth model must be small, base, or large")
+    if key in {"depth_model", "video_depth_model"}:
+        if value not in DEPTH_MODELS:
+            label = "Depth Model Videos" if key == "video_depth_model" else "Depth Model Photos"
+            raise ValueError(f"{label} must be small, base, large, godepth_v2, or godepth_v2m")
         return value
     if key in {"default_depth", "default_video_depth"}:
         number = float(value)
@@ -201,6 +212,20 @@ def _validate(key: str, value: Any, current: dict[str, Any]) -> Any:
             raise ValueError("Video storage must be at least 1 GB")
         return number
     return current[key]
+
+
+def depth_model_for(session: Session, photo) -> str:
+    """The model for this item: its own choice, or the photo or video default."""
+
+    chosen = str(getattr(photo, "depth_model", "") or "")
+    if chosen in DEPTH_MODELS:
+        return chosen
+    key = "video_depth_model" if getattr(photo, "media_type", "") == "video" else "depth_model"
+    value = str(get_value(session, key) or "")
+    if value in DEPTH_MODELS:
+        return value
+    fallback = str(get_value(session, "depth_model") or "small")
+    return fallback if fallback in DEPTH_MODELS else "small"
 
 
 def dumps_public(session: Session) -> str:

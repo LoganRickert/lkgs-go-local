@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type Settings } from "../api";
+import { api, DEPTH_MODELS, type Settings } from "../api";
 import { useStatus } from "../status";
 
 type Note = { kind: "ok" | "bad" | "working"; text: string };
@@ -146,11 +146,19 @@ export function SettingsPage() {
           <input type="number" min={1} max={100} value={settings.jpeg_quality} onChange={(event) => setSettings({ ...settings, jpeg_quality: Number(event.target.value) })} />
         </label>
         <label>
-          Depth Model
+          Depth Model Photos
           <select value={settings.depth_model} onChange={(event) => setSettings({ ...settings, depth_model: event.target.value as Settings["depth_model"] })}>
-            <option value="small">Small</option>
-            <option value="base">Base</option>
-            <option value="large">Large</option>
+            {DEPTH_MODELS.map((model) => (
+              <option key={model.value} value={model.value}>{model.label}</option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Depth Model Videos
+          <select value={settings.video_depth_model || settings.depth_model} onChange={(event) => setSettings({ ...settings, video_depth_model: event.target.value as Settings["video_depth_model"] })}>
+            {DEPTH_MODELS.map((model) => (
+              <option key={model.value} value={model.value}>{model.label}</option>
+            ))}
           </select>
         </label>
         <label>

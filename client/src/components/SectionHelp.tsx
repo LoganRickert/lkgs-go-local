@@ -232,7 +232,7 @@ function keyframeItems(): HelpItem[] {
 
 function pictureIntro(flags: HelpFlags): string {
   const eye = flags.stereo && !flags.vr180 ? " The frame shows the left eye. That eye is square for a side by side pair." : "";
-  return `The preview is the framed photo, flat or as a depth relief. It is the crop, and the Go shows the quilt built from it. Drag the preview, when no layer and no depth layer is selected, to pan.${eye} Depth layers sit in this section. Full Frame covers the whole picture. An added box replaces Focus, Depth, and Depth Ease inside that box, and a later box wins where they overlap. Collapsing this section leaves the Full Frame focus slider.`;
+  return `The preview is the framed photo, flat or as a depth relief. It is the crop, and the Go shows the quilt built from it. Drag the preview, when no layer and no depth layer is selected, to pan.${eye} Depth layers sit in this section. Full Frame covers the whole picture. An added box replaces Focus, Depth, and Depth Ease inside that box, and a later box wins where they overlap. Collapsing this section leaves Auto Focus and the Full Frame focus slider.`;
 }
 
 function pictureItems(flags: HelpFlags): HelpItem[] {
@@ -312,8 +312,12 @@ function depthItems(flags: HelpFlags): HelpItem[] {
       body: "The required depth layer. It always covers the picture from the top left to the bottom right. Its Focus, Depth, and Depth Ease are the ones the quilt uses everywhere a later box does not cover.",
     },
     {
+      name: "Auto Focus",
+      body: "Sets focus from the subject in the upper middle of the depth map. The focus slider hides while this is on. Depth, Depth Ease, and Show Focus stay. On a video with keyframes, each step can turn it on or off, and it holds until the next step changes it. A photo uses it for the whole picture.",
+    },
+    {
       name: "Focus",
-      body: "Where the height map sits on the glass. 0 is far and 1 is near. Pixels at this depth stay put. Pixels in front of it and behind it are what shift. On an added layer, this applies only inside the box.",
+      body: "Where the height map sits on the glass. 0 is far and 1 is near. Pixels at this depth stay put. Pixels in front of it and behind it are what shift. On an added layer, this applies only inside the box. Hidden while Auto Focus is on.",
     },
     {
       name: "Show Focus",
@@ -374,8 +378,8 @@ function detailItems(flags: HelpFlags): HelpItem[] {
   ];
   if (flags.video || flags.stereo) {
     items.push({
-      name: "Depth Method",
-      body: "How the height map is made. Depth Anything estimates one picture. RAFT and DEFOM use the two eyes, and they are listed only for a side by side item. Choose the method, then Save. A new method runs depth again.",
+      name: "Depth Model",
+      body: "The model for this item. With no choice saved, a video uses Depth Model Videos and a photo uses Depth Model Photos. Pick another model to keep that choice. RAFT and DEFOM use the two eyes, and they are listed only for a side by side item. Choose the model, then Save. A new model runs depth again.",
     });
   }
   if (flags.video) {
@@ -389,8 +393,8 @@ function detailItems(flags: HelpFlags): HelpItem[] {
         body: "How many frames pass between height maps, from 1 to 240. It starts at about a quarter of the frame rate, so 24 fps starts at 6 and 12 fps starts at 3. A video that already has interpolation on keeps its skip.",
       },
       {
-        name: "Download Height Map",
-        body: "Saves the height map of the first frame. The button stays off until that map is ready.",
+        name: "Download Depth Map",
+        body: "Saves the depth map of the first frame. The button stays off until that map is ready.",
       },
       {
         name: "Apply Audio to Existing File",
@@ -403,8 +407,8 @@ function detailItems(flags: HelpFlags): HelpItem[] {
     );
   } else if (flags.stereo) {
     items.push({
-      name: "Download Height Map",
-      body: "Saves the height map. The button stays off until that map is ready.",
+      name: "Download Depth Map",
+      body: "Saves the depth map. The button stays off until that map is ready.",
     });
   }
   if (!flags.quilt && !flags.weaved) {

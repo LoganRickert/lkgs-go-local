@@ -25,6 +25,7 @@ FRAMING_FIELDS: tuple[tuple[str, str], ...] = (
     ("view_roll", "number"),
     ("depth_scale", "number"),
     ("depth_ease", "number"),
+    ("auto_focus", "hold"),
 )
 
 COMMON_FIELDS: tuple[tuple[str, str], ...] = (
@@ -480,7 +481,7 @@ def _clean_value(name: str, mode: str, raw):
         if number != number:
             return None
         return _clamp_number(name, number)
-    if name in {"bold", "italic"}:
+    if name in {"bold", "italic", "auto_focus"}:
         return bool(raw)
     if name == "align":
         text = str(raw or "left")

@@ -303,3 +303,33 @@ def test_a_lazy_frame_for_one_time_does_not_create_another(monkeypatch):
     folder = photo_dir(get_settings(), photo_id) / "keyframes"
     names = sorted(path.name for path in folder.iterdir())
     assert names == ["1000.jpg", "1000.png"]
+
+
+def test_auto_focus_holds_until_the_next_keyframe():
+    photo = _photo(auto_focus=False)
+    tracks = [
+        {"time": 0, "framing": {"auto_focus": True, "focus": 0.2}, "layers": {}},
+        {"time": 4, "framing": {"auto_focus": False, "focus": 0.8}, "layers": {}},
+    ]
+    midway, _layers = sample_tracks(photo, [], tracks, 2)
+    assert midway["auto_focus"] is True
+    assert midway["focus"] == 0.5
+    later, _layers = sample_tracks(photo, [], tracks, 4)
+    assert later["auto_focus"] is False
+    view, _copies = frame_stand_in(photo, [], tracks, 2)
+    assert view.auto_focus is True
+    assert photo.auto_focus is False
+
+
+def test_auto_focus_uses_the_subject_in_the_visible_tile():
+    from app.services.quilt import _depth_shift
+
+    depth = np.zeros((100, 80), np.float32)
+    depth[18:50, 16:64] = 0.8
+    photo = SimpleNamespace(focus=0.1, depth_scale=10.0, depth_ease=0.0, auto_focus=True)
+    shaped, _jump, focus, _scale, _ease = _depth_shift(photo, depth, 0, 80)
+    assert abs(focus - 0.8) < 1e-6
+    assert abs(float(shaped[30, 30])) < 1e-5
+    manual = SimpleNamespace(focus=0.1, depth_scale=10.0, depth_ease=0.0, auto_focus=False)
+    _shaped, _jump, kept, _scale, _ease = _depth_shift(manual, depth, 0, 80)
+    assert abs(kept - 0.1) < 1e-6

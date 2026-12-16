@@ -685,17 +685,24 @@ def test_library_show_separates_photos_and_videos():
     app = create_app()
     client = TestClient(app)
     session = app.state.session_factory()
-    session.add(Photo(title="Still", media_type="photo", depth_status="done"))
-    session.add(Photo(title="Clip", media_type="video", depth_status="done"))
+    still = Photo(title="Still", media_type="photo", depth_status="done")
+    clip = Photo(title="Clip", media_type="video", depth_status="done")
+    session.add_all([still, clip])
     session.commit()
+    still_id, clip_id = still.id, clip.id
     session.close()
     photos = client.get("/api/photos?kind=photo")
     videos = client.get("/api/photos?kind=video")
     library = client.get("/api/photos")
     assert photos.status_code == 200
-    assert {item["title"] for item in photos.json()} == {"Still"}
-    assert {item["title"] for item in videos.json()} == {"Clip"}
-    assert {item["title"] for item in library.json()} >= {"Still", "Clip"}
+    photo_ids = {item["id"] for item in photos.json()}
+    video_ids = {item["id"] for item in videos.json()}
+    library_ids = {item["id"] for item in library.json()}
+    assert still_id in photo_ids
+    assert clip_id not in photo_ids
+    assert clip_id in video_ids
+    assert still_id not in video_ids
+    assert {still_id, clip_id} <= library_ids
 
 
 def test_upside_down_turns_a_sent_photo_and_leaves_a_video(monkeypatch):
@@ -772,6 +779,8 @@ def test_upside_down_turns_a_sent_photo_and_leaves_a_video(monkeypatch):
 
 
 def test_failed_display_is_saved_before_the_error_is_logged(monkeypatch):
+    from sqlalchemy import update
+
     from app.models import Job
     from app.services.jobs import enqueue, run_available
     from app.services.protocol import ProtocolError
@@ -784,6 +793,9 @@ def test_failed_display_is_saved_before_the_error_is_logged(monkeypatch):
     monkeypatch.setattr("app.services.publish.publish_single", explode)
     app = create_app()
     session = app.state.session_factory()
+    # Older queued jobs share this database. Finish them so this display is the one that runs.
+    session.execute(update(Job).where(Job.status == "queued").values(status="done", message="Drained"))
+    session.commit()
     job = enqueue(session, "display", message="Queued")
     job_id = job.id
     session.close()
@@ -812,6 +824,11 @@ def test_a_send_does_not_wait_behind_a_render():
     app = create_app()
     client = TestClient(app)
     session = app.state.session_factory()
+    # Older device jobs share this database and would be picked ahead of this send.
+    session.execute(
+        update(Job).where(Job.status == "queued", Job.kind.in_(DEVICE_KINDS)).values(status="done", message="Drained")
+    )
+    session.commit()
     render = enqueue(session, "quilt", message="Queued")
     send = enqueue(session, "display", message="Queued")
     session.close()
@@ -1708,9 +1725,7 @@ def test_reboot_sends_rebo_only_after_confirmation(monkeypatch):
     assert sent == ["10.0.0.9", "REBO"]
 
 
-def test_depth_job_cannot_be_cancelled():
-    from sqlalchemy import update
-
+def test_a_queued_depth_job_can_be_cancelled():
     from app.models import Job
     from app.services.jobs import enqueue
 
@@ -1721,10 +1736,12 @@ def test_depth_job_cannot_be_cancelled():
     job_id = job.id
     session.close()
     response = client.post(f"/api/jobs/{job_id}/cancel")
-    assert response.status_code == 409
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "cancelled"
     session = app.state.session_factory()
-    session.execute(update(Job).where(Job.id == job_id).values(status="done"))
-    session.commit()
+    stored = session.get(Job, job_id)
+    assert stored is not None
+    assert stored.status == "cancelled"
     session.close()
 
 
@@ -2246,3 +2263,53 @@ def test_sync_capture_uploads_only_a_deck_for_capture_jpg(monkeypatch):
     assert device.last_playlist_id is None
     assert job.message == "Capture is on the device"
     session.close()
+
+
+def test_depth_model_accepts_godepth_and_rejects_an_unknown_name():
+    app = create_app()
+    client = TestClient(app)
+    saved = client.put("/api/settings", json={"depth_model": "godepth_v2"})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["depth_model"] == "godepth_v2"
+    assert saved.json()["video_depth_model"] == "godepth_v2"
+    other = client.put("/api/settings", json={"depth_model": "godepth_v2m"})
+    assert other.status_code == 200, other.text
+    assert other.json()["depth_model"] == "godepth_v2m"
+    videos = client.put("/api/settings", json={"video_depth_model": "base"})
+    assert videos.status_code == 200, videos.text
+    assert videos.json()["video_depth_model"] == "base"
+    assert videos.json()["depth_model"] == "godepth_v2m"
+    rejected = client.put("/api/settings", json={"depth_model": "huge"})
+    assert rejected.status_code == 400, rejected.text
+    rejected_video = client.put("/api/settings", json={"video_depth_model": "huge"})
+    assert rejected_video.status_code == 400, rejected_video.text
+
+
+def test_an_item_uses_its_model_or_the_default_for_its_kind():
+    from app.models import Photo
+    from app.services.settings_store import depth_model_for, set_values
+
+    app = create_app()
+    client = TestClient(app)
+    session = app.state.session_factory()
+    set_values(session, {"depth_model": "large", "video_depth_model": "godepth_v2"})
+    session.commit()
+    photo = Photo(media_type="photo", depth_model="")
+    video = Photo(media_type="video", depth_model="")
+    pinned = Photo(media_type="video", depth_model="base")
+    assert depth_model_for(session, photo) == "large"
+    assert depth_model_for(session, video) == "godepth_v2"
+    assert depth_model_for(session, pinned) == "base"
+    session.close()
+    uploaded = client.post("/api/photos", files=[("files", ("clip.png", _png(), "image/png"))])
+    assert uploaded.status_code == 200, uploaded.text
+    photo_id = uploaded.json()[0]["id"]
+    assert uploaded.json()[0]["depth_model"] == ""
+    chosen = client.patch(f"/api/photos/{photo_id}", json={"depth_model": "godepth_v2m"})
+    assert chosen.status_code == 200, chosen.text
+    assert chosen.json()["depth_model"] == "godepth_v2m"
+    cleared = client.patch(f"/api/photos/{photo_id}", json={"depth_model": ""})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["depth_model"] == ""
+    rejected = client.patch(f"/api/photos/{photo_id}", json={"depth_model": "raft"})
+    assert rejected.status_code == 400, rejected.text

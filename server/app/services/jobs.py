@@ -414,7 +414,7 @@ def _estimate_locked(session: Session, settings: Settings, photo: Photo, rgb, es
     viewed = fit_rgb(crop_eye(rgb, pack, eye) if pack else rgb)
     if not measure:
         return viewed, _blank_depth(viewed)
-    return viewed, _estimate(session, settings, viewed, estimator)
+    return viewed, _estimate(session, settings, photo, viewed, estimator)
 
 
 def _blank_depth(rgb):
@@ -436,7 +436,7 @@ def _raft_view(session: Session, photo: Photo) -> dict:
     from app.services.depth_regions import largest_reach, regions_of
 
     reach = largest_reach(
-        float(photo.focus),
+        0.0 if bool(getattr(photo, "auto_focus", False)) else float(photo.focus),
         float(photo.depth_scale),
         float(getattr(photo, "depth_ease", 0) or 0),
         regions_of(photo),
@@ -453,14 +453,14 @@ def _raft_view(session: Session, photo: Photo) -> dict:
     }
 
 
-def _estimate(session: Session, settings: Settings, rgb, estimator):
-    from app.services.settings_store import get_value
+def _estimate(session: Session, settings: Settings, photo, rgb, estimator):
+    from app.services.settings_store import depth_model_for
 
     if estimator is not None:
         return estimator(rgb)
     from app.services.depth import estimate
 
-    model_name = str(get_value(session, "depth_model"))
+    model_name = depth_model_for(session, photo)
     try:
         return estimate(rgb, model_name, settings.model_dir)
     except ModuleNotFoundError as exc:
@@ -636,6 +636,11 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
     from app.services.keyframes import frame_stand_in, parsed_keyframes
 
     tracks = parsed_keyframes(photo) if photo.keyframes_enabled else []
+    from app.services.godepth_weave import color_window, fast_eligible, fast_model, weave_godepth, window_depth
+    from app.services.settings_store import depth_model_for
+
+    depth_model = depth_model_for(session, photo)
+    godepth_video = fast_model(depth_model)
 
     def frame_view(frame_index: int):
         if not tracks:
@@ -658,8 +663,11 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
             if full is None:
                 return None
         began = time.monotonic()
-        view, _layers = frame_view(frame_index)
-        _shown, measured = _estimate_view(session, settings, view, full, estimator)
+        view, layers = frame_view(frame_index)
+        if godepth_video and fast_eligible(view, layers):
+            measured = window_depth(color_window(view, full), depth_model)
+        else:
+            _shown, measured = _estimate_view(session, settings, view, full, estimator)
         measure_calls += 1
         measure_seconds += time.monotonic() - began
         depth_cache[frame_index] = measured
@@ -694,14 +702,20 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
             frame_started = time.monotonic()
             blended = False
             view, view_layers = frame_view(index)
-            if stride <= 1:
-                rgb, depth = _estimate_view(session, settings, view, full, estimator)
-            else:
+            use_fast = godepth_video and fast_eligible(view, view_layers)
+            window = color_window(view, full) if use_fast else None
+            quilt = None
+            if window is not None and stride <= 1:
+                began = time.monotonic()
+                depth = window_depth(window, depth_model)
+                measure_calls += 1
+                measure_seconds += time.monotonic() - began
+                quilt = weave_godepth(view, window, depth, calibration, int(layout["tile_width"]))
+            elif window is not None:
                 key, nxt = depth_span(index, total, stride)
                 blended = index != key and index != nxt
                 for stale in [item for item in depth_cache if item != key and item != nxt]:
                     del depth_cache[stale]
-                rgb, _skipped = _estimate_view(session, settings, view, full, estimator, measure=False)
                 near = cached_depth(key, full if index == key else None)
                 far = near if nxt == key else cached_depth(nxt, full if index == nxt else None)
                 if near is None:
@@ -709,16 +723,34 @@ def _run_video(session: Session, settings: Settings, job: Job, estimator) -> Non
                 if far is None:
                     far = near
                 depth = blend_depth(near, far, index, key, nxt)
-                if depth.shape[:2] != rgb.shape[:2]:
-                    import cv2
+                if depth.shape[:2] == window.shape[:2]:
+                    quilt = weave_godepth(view, window, depth, calibration, int(layout["tile_width"]))
+            if quilt is None:
+                if stride <= 1:
+                    rgb, depth = _estimate_view(session, settings, view, full, estimator)
+                else:
+                    key, nxt = depth_span(index, total, stride)
+                    blended = index != key and index != nxt
+                    for stale in [item for item in depth_cache if item != key and item != nxt]:
+                        del depth_cache[stale]
+                    rgb, _skipped = _estimate_view(session, settings, view, full, estimator, measure=False)
+                    near = cached_depth(key, full if index == key else None)
+                    far = near if nxt == key else cached_depth(nxt, full if index == nxt else None)
+                    if near is None:
+                        raise RuntimeError("ffmpeg skipped a frame")
+                    if far is None:
+                        far = near
+                    depth = blend_depth(near, far, index, key, nxt)
+                    if depth.shape[:2] != rgb.shape[:2]:
+                        import cv2
 
-                    depth = cv2.resize(depth, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
-            quilt = weave_panel(
-                render_arrays(view, view_layers, preset, rgb, depth),
-                int(layout["columns"]),
-                int(layout["rows"]),
-                calibration,
-            )
+                        depth = cv2.resize(depth, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
+                quilt = weave_panel(
+                    render_arrays(view, view_layers, preset, rgb, depth),
+                    int(layout["columns"]),
+                    int(layout["rows"]),
+                    calibration,
+                )
             if encoder is None:
                 encoder = open_encoder(settings, part, int(quilt.shape[1]), int(quilt.shape[0]), fps, crf)
             if encoder.stdin is None:

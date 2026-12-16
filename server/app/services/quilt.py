@@ -10,7 +10,7 @@ from PIL import Image
 
 from app.models import Layer, Photo
 from app.services.decks import preset_layout, quilt_sidecar
-from app.services.framing import frame_placement, paint_frame, resize_to
+from app.services.framing import frame_placement, paint_frame, resize_to, subject_focus
 from app.services.grade import grade_rgb
 from app.services.layers import layer_dir, paint_layers_on_views
 
@@ -203,7 +203,9 @@ def _photo_margin(photo) -> int:
     from app.services.depth_regions import largest_reach, regions_of
 
     ease = float(getattr(photo, "depth_ease", 0) or 0)
-    return int(math.ceil(largest_reach(float(photo.focus), float(photo.depth_scale), ease, regions_of(photo))))
+    # Auto focus is chosen after the frame is cropped, so the margin has to cover either extreme.
+    focus = 0.0 if bool(getattr(photo, "auto_focus", False)) else float(photo.focus)
+    return int(math.ceil(largest_reach(focus, float(photo.depth_scale), ease, regions_of(photo))))
 
 
 def _depth_shift(photo, framed_depth: np.ndarray, origin: int, tile_width: int):
@@ -216,13 +218,14 @@ def _depth_shift(photo, framed_depth: np.ndarray, origin: int, tile_width: int):
 
     ease = float(getattr(photo, "depth_ease", 0) or 0)
     regions = regions_of(photo)
+    focus = _resolved_focus(photo, framed_depth, origin, tile_width)
     if not regions:
-        shaped = shape_disparity(framed_depth, photo.focus, photo.depth_scale, ease)
-        return shaped, 0.18 * abs(float(photo.depth_scale)), float(photo.focus), float(photo.depth_scale), ease
+        shaped = shape_disparity(framed_depth, focus, photo.depth_scale, ease)
+        return shaped, 0.18 * abs(float(photo.depth_scale)), focus, float(photo.depth_scale), ease
     focus_map, scale_map, ease_map = parameter_maps(
         framed_depth.shape[0],
         framed_depth.shape[1],
-        float(photo.focus),
+        focus,
         float(photo.depth_scale),
         ease,
         regions,
@@ -232,6 +235,18 @@ def _depth_shift(photo, framed_depth: np.ndarray, origin: int, tile_width: int):
     shaped = shape_disparity(framed_depth, focus_map, scale_map, ease_map)
     center = slice(int(origin), int(origin) + int(tile_width))
     return shaped, largest_jump(float(photo.depth_scale), regions), focus_map[:, center], scale_map[:, center], ease_map[:, center]
+
+
+def _resolved_focus(photo, framed_depth: np.ndarray, origin: int, tile_width: int) -> float:
+    """The slider, or the subject in the visible tile when Auto Focus is on."""
+
+    stored = float(photo.focus)
+    if not bool(getattr(photo, "auto_focus", False)):
+        return stored
+    tile = framed_depth[:, int(origin) : int(origin) + int(tile_width)]
+    if tile.size == 0:
+        return stored
+    return subject_focus(tile)
 
 
 def _oversample_sides(
@@ -331,6 +346,10 @@ def render_forward(
 
     if view_count < 1:
         raise ValueError("view_count must be positive")
+    if view_count == 66 and not edge:
+        numba_views = _render_forward_numba(color, disparity)
+        if numba_views is not None:
+            return numba_views
     from app.services.gpu import gpu_fallback, use_gpu
 
     if use_gpu():
@@ -341,6 +360,32 @@ def render_forward(
         except Exception as exc:
             gpu_fallback(exc)
     return _render_forward_cpu(color, disparity, view_count, edge, edge_jump)
+
+
+def _render_forward_numba(color: np.ndarray, disparity: np.ndarray) -> list[np.ndarray] | None:
+    """66 full-width views from the GoDepth Numba splat. None when Numba is absent."""
+
+    from app.services.godepth import numba_kernels
+
+    kernels = numba_kernels()
+    if kernels is None:
+        return None
+    render_wide, workspace = kernels
+    frame = np.ascontiguousarray(color, dtype=np.uint8)
+    shift = np.ascontiguousarray(disparity, dtype=np.float32)
+    order = np.argsort(shift, axis=1).astype(np.int32)
+    betas = np.linspace(-1.0, 1.0, 66, dtype=np.float32)
+    height, width = shift.shape
+    canvases, holes, hole_flags, _tiles, depth_maps, known_maps = workspace(height, width)
+    render_wide(frame, shift, order, betas, canvases, holes, hole_flags, depth_maps, known_maps)
+    views = []
+    for index in range(66):
+        wide = np.array(canvases[index], copy=True)
+        if hole_flags[index]:
+            softened = cv2.GaussianBlur(wide, (5, 1), 0)
+            wide[holes[index].astype(bool)] = softened[holes[index].astype(bool)]
+        views.append(wide)
+    return views
 
 
 def _render_forward_cpu(

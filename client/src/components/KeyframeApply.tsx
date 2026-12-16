@@ -29,7 +29,7 @@ function SectionToggle({
 }
 
 const PICTURE_FIELDS = FRAMING_FIELDS.filter((field) => field.name === "zoom" || field.name === "pan_x" || field.name === "pan_y" || field.name === "view_roll");
-const FULL_FRAME_FIELDS = FRAMING_FIELDS.filter((field) => field.name === "focus" || field.name === "depth_scale" || field.name === "depth_ease");
+const FULL_FRAME_FIELDS = FRAMING_FIELDS.filter((field) => field.name === "auto_focus" || field.name === "focus" || field.name === "depth_scale" || field.name === "depth_ease");
 
 function fieldIds(photo: Photo, frame: Photo): string[] {
   const ids = FRAMING_FIELDS.map((field) => `framing:${field.name}`);

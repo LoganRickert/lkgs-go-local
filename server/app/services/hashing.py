@@ -33,6 +33,7 @@ def settings_payload(photo: Photo, layers: list[Layer]) -> dict[str, Any]:
         "pan_y": round(float(photo.pan_y), 4),
         "zoom": round(float(photo.zoom), 4),
         "focus": round(float(photo.focus), 4),
+        **({"auto_focus": True} if bool(getattr(photo, "auto_focus", False)) else {}),
         "brightness": round(float(getattr(photo, "brightness", 0) or 0), 4),
         "contrast": round(float(getattr(photo, "contrast", 0) or 0), 4),
         "saturation": round(float(getattr(photo, "saturation", 0) or 0), 4),
@@ -46,6 +47,11 @@ def settings_payload(photo: Photo, layers: list[Layer]) -> dict[str, Any]:
             else {}
         ),
         "depth_edge": getattr(photo, "depth_edge", None) or "",
+        **(
+            {"depth_model": photo.depth_model}
+            if getattr(photo, "depth_model", None) in {"small", "base", "large", "godepth_v2", "godepth_v2m"}
+            else {}
+        ),
         "output_format": photo.output_format,
         "clip_start": round(float(getattr(photo, "clip_start", 0) or 0), 3),
         "clip_end": round(float(getattr(photo, "clip_end", 0) or 0), 3),

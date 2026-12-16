@@ -122,6 +122,8 @@ def _ensure_columns(engine) -> None:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN stereo_eye VARCHAR(8) NOT NULL DEFAULT ''")
         if photo_rows and "depth_source" not in photo_names:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN depth_source VARCHAR(8) NOT NULL DEFAULT ''")
+        if photo_rows and "depth_model" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN depth_model VARCHAR(16) NOT NULL DEFAULT ''")
         if photo_rows and "depth_interpolate" not in photo_names:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN depth_interpolate BOOLEAN NOT NULL DEFAULT 1")
         if photo_rows and "depth_stride" not in photo_names:
@@ -139,6 +141,8 @@ def _ensure_columns(engine) -> None:
             connection.exec_driver_sql("ALTER TABLE depth_regions ADD COLUMN own_depth BOOLEAN NOT NULL DEFAULT 0")
         if region_rows and "local_depth" not in region_names:
             connection.exec_driver_sql("ALTER TABLE depth_regions ADD COLUMN local_depth BOOLEAN NOT NULL DEFAULT 0")
+        if photo_rows and "auto_focus" not in photo_names:
+            connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN auto_focus BOOLEAN NOT NULL DEFAULT 0")
         if photo_rows and "rendered_at" not in photo_names:
             connection.exec_driver_sql("ALTER TABLE photos ADD COLUMN rendered_at DATETIME")
             connection.exec_driver_sql(

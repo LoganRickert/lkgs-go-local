@@ -31,6 +31,10 @@ depth = [
   "scipy>=1.11",
   "opt_einsum>=3.3",
 ]
+fast = [
+  "numba>=0.59",
+  "moderngl>=5.8",
+]
 dev = [
   "pytest>=9.2.0",
   "httpx>=0.29.0",

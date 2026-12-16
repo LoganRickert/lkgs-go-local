@@ -22,6 +22,10 @@ MODEL_IDS = {
 def estimate(rgb: np.ndarray, model_name: str, cache_dir: Path) -> np.ndarray:
     """Return a float32 map, 0 far and 1 near, the same size as rgb."""
 
+    if model_name in {"godepth_v2", "godepth_v2m"}:
+        from app.services.godepth import estimate as estimate_godepth
+
+        return estimate_godepth(rgb, model_name)
     predicted = _predict(rgb, model_name, cache_dir)
     return normalize_near(predicted)
 

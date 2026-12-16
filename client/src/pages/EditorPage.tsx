@@ -1,9 +1,9 @@
 import { Box, ChevronsDown, ChevronsUp, Clapperboard, Crop, Download, File, FileText, Film, Image as ImageIcon, Layers, Loader2, Maximize, Monitor, MoveHorizontal, RotateCcw, RotateCw, Save, SlidersHorizontal, Upload, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { api, type DepthRegion, type Layer, type Photo, type Playlist } from "../api";
+import { api, DEPTH_MODELS, type DepthModel, type DepthRegion, type Layer, type Photo, type Playlist } from "../api";
 import type { Grade } from "../grade";
-import { stereoEye, widthZoomFactor } from "../frame";
+import { stereoEye, subjectFocus, widthZoomFactor } from "../frame";
 import { isVr180, vrScreenZoom } from "../project";
 import { DepthLayerCard } from "../components/DepthLayerCard";
 import { DepthView } from "../components/DepthView";
@@ -127,6 +127,7 @@ export function EditorPage() {
   });
   const [videoBytes, setVideoBytes] = useState<number | null>(null);
   const [videoFps, setVideoFps] = useState<number | null>(null);
+  const [modelDefaults, setModelDefaults] = useState<{ photo: DepthModel; video: DepthModel }>({ photo: "small", video: "small" });
   const [phase, setPhase] = useState("");
   const [sendProgress, setSendProgress] = useState<{ sent: number; total: number } | null>(null);
   const [resumeSend, setResumeSend] = useState<{ jobId: number; message: string; sent: number; total: number } | null>(null);
@@ -170,7 +171,10 @@ export function EditorPage() {
 
   useEffect(() => {
     api.photo(id).then(setPhoto).catch((err: Error) => setError(err.message));
-    api.settings().then((settings) => setVideoFps(settings.video_fps)).catch(() => undefined);
+    api.settings().then((settings) => {
+      setVideoFps(settings.video_fps);
+      setModelDefaults({ photo: settings.depth_model, video: settings.video_depth_model || settings.depth_model });
+    }).catch(() => undefined);
     api.playlists().then(setPlaylists).catch(() => undefined);
     api.devices().then((rows) => {
       setDevices(rows);
@@ -291,6 +295,10 @@ export function EditorPage() {
   const previousStop = nearestStop(stepTime, -1, keyInterval, keyTimes, clipStart, clipEnd);
   const nextStop = nearestStop(stepTime, 1, keyInterval, keyTimes, clipStart, clipEnd);
   const shown = useMemo(() => (photo && keyOn ? overlayKeyframe(photo, stepTime) : photo), [photo, keyOn, stepTime]);
+  const viewFocus = useMemo(() => {
+    if (!shown?.auto_focus || !depth) return shown?.focus ?? photo?.focus ?? 0.5;
+    return subjectFocus(depth, shown.fit_mode, shown.pan_x, shown.pan_y, shown.zoom, photo?.stereo_pack || "", photo?.stereo_eye || "");
+  }, [shown, depth, photo?.focus, photo?.stereo_pack, photo?.stereo_eye]);
   const ownDepthKey = useMemo(() => {
     if (!shown) return "";
     const rows = (shown.depth_regions ?? []).filter((region) => region.own_depth || region.local_depth);
@@ -480,6 +488,15 @@ export function EditorPage() {
   }
 
   const frame = shown ?? photo;
+
+  function setAutoFocus(on: boolean) {
+    if (!photo) return;
+    if (photo.media_type === "video" && photo.keyframes_enabled) {
+      setPhoto({ ...photo, keyframes: writeFraming(photo.keyframes ?? [], stepTime, { auto_focus: on }) });
+      return;
+    }
+    update({ auto_focus: on });
+  }
 
   function editFraming(patch: Partial<Pick<Photo, "zoom" | "focus" | "pan_x" | "pan_y" | "view_roll" | "depth_scale" | "depth_ease">>) {
     if (!photo) return;
@@ -1024,7 +1041,7 @@ export function EditorPage() {
                 panX={frame.pan_x}
                 panY={frame.pan_y}
                 zoom={frame.zoom}
-                focus={frame.focus}
+                focus={viewFocus}
                 showFocus={showFocus}
                 depthScale={frame.depth_scale}
                 depthEase={frame.depth_ease ?? 0}
@@ -1044,7 +1061,7 @@ export function EditorPage() {
                 panX={frame.pan_x}
                 panY={frame.pan_y}
                 zoom={frame.zoom}
-                focus={frame.focus}
+                focus={viewFocus}
                 showFocus={showFocus}
                 grade={photoGrade(photo)}
                 stereoPack={photo.stereo_pack || ""}
@@ -1135,6 +1152,16 @@ export function EditorPage() {
           <section id="output-section" className={openSections.output ? "panel" : "panel collapsed"} data-section="output" aria-labelledby="output-heading">
             <PanelHeading id="output-heading" title="Output" open={openSections.output} onToggle={() => setOpenSections((current) => ({ ...current, output: !current.output }))} onHelp={() => setHelp("output")} />
             <div className="output-block">
+              {photo.depth_status === "failed" && (
+                <div className="working-row">
+                  <p className="notice bad" role="alert">
+                    Depth Failed{photo.queue_position ? `, ${photo.queue_position} in line` : ""}
+                  </p>
+                  <button type="button" className="secondary" title="Run depth estimation again." onClick={() => api.retry(id).then(() => api.photo(id).then(setPhoto))}>
+                    Retry Depth
+                  </button>
+                </div>
+              )}
               {(busy === "save" || busy === "render" || busy === "display" || busy === "rotate" || busy === "depth") && phase && (
                 <div className="working-stack">
                   <div className="working-row">
@@ -1347,18 +1374,11 @@ export function EditorPage() {
               </div>
             </div>
           </section>
-          {waiting && (
-            <p data-section="output" className={photo.depth_status === "failed" ? "notice bad" : "notice"}>
-              {photo.depth_status === "failed" ? "Depth Failed" : photo.media_type === "video" ? "Preparing Video" : "Preparing Photo"}
+          {waiting && photo.depth_status !== "failed" && (
+            <p data-section="output" className="notice">
+              {photo.media_type === "video" ? "Preparing Video" : "Preparing Photo"}
               {photo.queue_position ? `, ${photo.queue_position} in line` : ""}
             </p>
-          )}
-          {photo.depth_status === "failed" && (
-            <div data-section="output">
-              <button type="button" title="Run depth estimation again." onClick={() => api.retry(id).then(() => api.photo(id).then(setPhoto))}>
-                Retry Depth
-              </button>
-            </div>
           )}
           {photo.duplicate_of && <p className="panel muted" data-section="output">Matches photo {photo.duplicate_of}</p>}
           {photo.media_type === "video" && !finishedUpload && (
@@ -1544,9 +1564,33 @@ export function EditorPage() {
                   <h3>Full Frame</h3>
                 </div>
                 <div className="fields">
-                  <KeyedField className="pin-focus" label="Focus" readout={frame.focus.toFixed(2)} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "focus")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "focus") })}>
-                    <input type="range" min={0} max={1} step={0.01} value={frame.focus} onChange={(event) => editFraming({ focus: Number(event.target.value) })} />
-                  </KeyedField>
+                  <div className={["keyed-field", "pin-focus", keyOn && framingSet(photo.keyframes ?? [], stepTime, "auto_focus") ? "on" : ""].filter(Boolean).join(" ")}>
+                    <button
+                      type="button"
+                      className="secondary"
+                      aria-pressed={frame.auto_focus === true}
+                      title="Set focus from the subject in the depth map. The focus slider stays hidden while this is on."
+                      onClick={() => setAutoFocus(frame.auto_focus !== true)}
+                    >
+                      Auto Focus
+                    </button>
+                    {keyOn && framingSet(photo.keyframes ?? [], stepTime, "auto_focus") && (
+                      <button
+                        type="button"
+                        className="key-diamond"
+                        title="Clear the Auto Focus value on this keyframe."
+                        aria-label="Clear Auto Focus Keyframe"
+                        onClick={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "auto_focus") })}
+                      >
+                        <span aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                  {frame.auto_focus !== true && (
+                    <KeyedField className="pin-focus" label="Focus" readout={frame.focus.toFixed(2)} keyed={keyOn && framingSet(photo.keyframes ?? [], stepTime, "focus")} onClear={() => update({ keyframes: clearFraming(photo.keyframes ?? [], stepTime, "focus") })}>
+                      <input type="range" min={0} max={1} step={0.01} value={frame.focus} onChange={(event) => editFraming({ focus: Number(event.target.value) })} />
+                    </KeyedField>
+                  )}
                   <label className="checks">
                     <input type="checkbox" checked={showFocus} onChange={(event) => setShowFocus(event.target.checked)} />
                     Show Focus
@@ -1642,17 +1686,14 @@ export function EditorPage() {
               {(photo.media_type === "video" || photo.stereo_pack === "lr" || photo.stereo_pack === "tb") && (
                 <>
                   <label>
-                    Depth Method
+                    Depth Model
                     <select
-                      value={
-                        (photo.stereo_pack === "lr" || photo.stereo_pack === "tb") &&
-                        (photo.depth_source === "raft" || photo.depth_source === "defom")
-                          ? photo.depth_source
-                          : ""
-                      }
-                      onChange={(event) => update({ depth_source: event.target.value === "raft" || event.target.value === "defom" ? event.target.value : "" })}
+                      value={selectedDepthModel(photo, modelDefaults)}
+                      onChange={(event) => update(depthModelPatch(photo, modelDefaults, event.target.value))}
                     >
-                      <option value="">Depth Anything</option>
+                      {DEPTH_MODELS.map((model) => (
+                        <option key={model.value} value={model.value}>{model.label}</option>
+                      ))}
                       {(photo.stereo_pack === "lr" || photo.stereo_pack === "tb") && <option value="raft">RAFT</option>}
                       {(photo.stereo_pack === "lr" || photo.stereo_pack === "tb") && <option value="defom">DEFOM</option>}
                     </select>
@@ -1689,15 +1730,15 @@ export function EditorPage() {
                     <a
                       className="button secondary"
                       href={`/api/photos/${id}/height`}
-                      title={photo.media_type === "video" ? "Download the height map of the first frame." : "Download the height map."}
+                      title={photo.media_type === "video" ? "Download the depth map of the first frame." : "Download the depth map."}
                     >
                       <Download size={18} strokeWidth={1.75} aria-hidden="true" />
-                      Download Height Map
+                      Download Depth Map
                     </a>
                   ) : (
-                    <button type="button" className="secondary" disabled title="The height map is not ready.">
+                    <button type="button" className="secondary" disabled title="The depth map is not ready.">
                       <Download size={18} strokeWidth={1.75} aria-hidden="true" />
-                      Download Height Map
+                      Download Depth Map
                     </button>
                   )}
                 </>
@@ -2229,6 +2270,23 @@ function readyLayer(layer: Layer): Layer {
   };
 }
 
+function selectedDepthModel(photo: Photo, defaults: { photo: DepthModel; video: DepthModel }): string {
+  if ((photo.stereo_pack === "lr" || photo.stereo_pack === "tb") && (photo.depth_source === "raft" || photo.depth_source === "defom")) {
+    return photo.depth_source;
+  }
+  if (DEPTH_MODELS.some((model) => model.value === photo.depth_model)) return photo.depth_model;
+  return photo.media_type === "video" ? defaults.video : defaults.photo;
+}
+
+function depthModelPatch(photo: Photo, defaults: { photo: DepthModel; video: DepthModel }, value: string): Partial<Photo> {
+  if (value === "raft" || value === "defom") return { depth_source: value };
+  const fallback = photo.media_type === "video" ? defaults.video : defaults.photo;
+  return {
+    depth_source: "",
+    depth_model: value === fallback ? "" : (value as DepthModel),
+  };
+}
+
 function payload(photo: Photo) {
   return {
     title: photo.title,
@@ -2240,6 +2298,7 @@ function payload(photo: Photo) {
     pan_y: photo.pan_y,
     zoom: photo.zoom,
     focus: photo.focus,
+    auto_focus: photo.auto_focus === true,
     brightness: photo.brightness ?? 0,
     contrast: photo.contrast ?? 0,
     saturation: photo.saturation ?? 0,
@@ -2250,6 +2309,7 @@ function payload(photo: Photo) {
     depth_ease: Math.min(1, Math.max(0, photo.depth_ease ?? 0)),
     depth_edge: photo.depth_edge === "black" || photo.depth_edge === "background" ? photo.depth_edge : "",
     depth_source: photo.depth_source === "raft" || photo.depth_source === "defom" ? photo.depth_source : "",
+    depth_model: DEPTH_MODELS.some((model) => model.value === photo.depth_model) ? photo.depth_model : "",
     depth_interpolate: photo.depth_interpolate === true,
     depth_stride: Math.min(240, Math.max(1, Math.round(photo.depth_stride ?? defaultFrameSkip(24)))),
     clip_start: photo.clip_start ?? 0,

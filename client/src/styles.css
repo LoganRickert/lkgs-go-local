@@ -609,6 +609,7 @@ input[type="file"]::file-selector-button {
 }
 .fields { display: grid; gap: 0.8rem; }
 .fields > button, .fields > .button { justify-self: start; }
+.fields .pin-focus > button.secondary { width: 100%; }
 .danger-zone {
   display: flex;
   justify-content: center;

@@ -48,6 +48,11 @@ if [[ -n "${LKGS_DEFOM_DIR:-}" ]]; then
 else
   echo "DEFOM:   not configured. Set LKGS_DEFOM_DIR."
 fi
+if [[ -n "${LKGS_GODEPTH_DIR:-}" ]]; then
+  echo "GoDepth: configured"
+else
+  echo "GoDepth: not configured. Set LKGS_GODEPTH_DIR."
+fi
 
 (cd client && exec "$pnpm_bin" dev --host 127.0.0.1 --port 5173) &
 vite_pid=$!

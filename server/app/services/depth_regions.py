@@ -181,7 +181,7 @@ def source_window(
     return x0, y0, x1, y1
 
 
-def _model_settings():
+def _model_settings(photo=None):
     global _SESSION_FACTORY, _SESSION_DB
     from app.config import get_settings
     from app.db import make_session_factory
@@ -194,7 +194,9 @@ def _model_settings():
         _SESSION_DB = path
     session = _SESSION_FACTORY()
     try:
-        name = str(get_value(session, "depth_model") or "small")
+        from app.services.settings_store import depth_model_for
+
+        name = depth_model_for(session, photo) if photo is not None else str(get_value(session, "depth_model") or "small")
     finally:
         session.close()
     return name, settings
@@ -221,7 +223,7 @@ def apply_own_depth(color: np.ndarray, depth: np.ndarray, photo, estimate_fn=Non
     if estimate_fn is None:
         from app.services.depth import estimate
 
-        model_name, settings = _model_settings()
+        model_name, settings = _model_settings(photo)
 
         def estimate_fn(crop, _name=model_name, _settings=settings):
             return estimate(np.ascontiguousarray(crop[:, :, :3]), _name, _settings.model_dir)

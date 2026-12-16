@@ -57,6 +57,13 @@ def _stereo_field(raw: dict, name: str, allowed: set[str]) -> str:
     return value
 
 
+def _depth_model_choice(raw: dict) -> str:
+    value = str(raw.get("depth_model") or "")
+    if value in {"small", "base", "large", "godepth_v2", "godepth_v2m"}:
+        return value
+    return ""
+
+
 def _view_roll(raw: dict) -> float:
     from app.services.projection import clamped_roll
 
@@ -88,6 +95,7 @@ def export_playlist(session: Session, playlist: Playlist, include_photos: bool) 
             "pan_y": photo.pan_y,
             "zoom": photo.zoom,
             "focus": photo.focus,
+            "auto_focus": bool(getattr(photo, "auto_focus", False)),
             "brightness": photo.brightness,
             "contrast": photo.contrast,
             "saturation": photo.saturation,
@@ -100,6 +108,7 @@ def export_playlist(session: Session, playlist: Playlist, include_photos: bool) 
             "stereo_pack": photo.stereo_pack or "",
             "stereo_eye": photo.stereo_eye or "",
             "depth_source": photo.depth_source or "",
+            "depth_model": getattr(photo, "depth_model", "") or "",
             "depth_interpolate": bool(photo.depth_interpolate) if photo.depth_interpolate is not None else False,
             "depth_stride": int(photo.depth_stride or 12),
             "unique_on_device": photo.unique_on_device,
@@ -249,6 +258,7 @@ def _clone_photo(session: Session, settings: Settings, existing: Photo, raw: dic
         pan_y=float(raw.get("pan_y") or 0),
         zoom=float(raw.get("zoom") or 1),
         focus=float(raw.get("focus") if raw.get("focus") is not None else existing.focus),
+        auto_focus=bool(raw.get("auto_focus")),
         brightness=_grade_value(raw, "brightness"),
         contrast=_grade_value(raw, "contrast"),
         saturation=_grade_value(raw, "saturation"),
@@ -261,6 +271,7 @@ def _clone_photo(session: Session, settings: Settings, existing: Photo, raw: dic
         stereo_pack=_stereo_field(raw, "stereo_pack", {"", "lr", "tb"}),
         stereo_eye=_stereo_field(raw, "stereo_eye", {"", "lr", "rl"}),
         depth_source=_stereo_field(raw, "depth_source", {"", "raft", "defom"}),
+        depth_model=_depth_model_choice(raw),
         depth_interpolate=bool(raw["depth_interpolate"]) if raw.get("depth_interpolate") is not None else False,
         depth_stride=_depth_stride(session, raw),
         view_roll=_view_roll(raw),
@@ -312,6 +323,7 @@ def _photo_from_zip(
         pan_y=float(raw.get("pan_y") or 0),
         zoom=float(raw.get("zoom") or 1),
         focus=float(raw.get("focus") if raw.get("focus") is not None else 0.5),
+        auto_focus=bool(raw.get("auto_focus")),
         brightness=_grade_value(raw, "brightness"),
         contrast=_grade_value(raw, "contrast"),
         saturation=_grade_value(raw, "saturation"),
@@ -324,6 +336,7 @@ def _photo_from_zip(
         stereo_pack=_stereo_field(raw, "stereo_pack", {"", "lr", "tb"}),
         stereo_eye=_stereo_field(raw, "stereo_eye", {"", "lr", "rl"}),
         depth_source=_stereo_field(raw, "depth_source", {"", "raft", "defom"}),
+        depth_model=_depth_model_choice(raw),
         depth_interpolate=bool(raw["depth_interpolate"]) if raw.get("depth_interpolate") is not None else False,
         depth_stride=_depth_stride(session, raw),
         view_roll=_view_roll(raw),

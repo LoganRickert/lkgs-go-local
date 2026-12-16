@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     ffmpeg: str = "ffmpeg"
     ffprobe: str = "ffprobe"
     defom_dir: Path | None = None
+    godepth_dir: Path | None = None
 
     @property
     def database_path(self) -> Path:

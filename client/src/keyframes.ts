@@ -14,6 +14,7 @@ export const FRAMING_FIELDS: FieldDef[] = [
   { name: "view_roll", mode: "number" },
   { name: "depth_scale", mode: "number" },
   { name: "depth_ease", mode: "number" },
+  { name: "auto_focus", mode: "hold" },
 ];
 
 const COMMON_FIELDS: FieldDef[] = [
@@ -51,6 +52,7 @@ const LAYER_EXTRAS: Record<string, FieldDef[]> = {
 export const FIELD_LABELS: Record<string, string> = {
   zoom: "Zoom",
   focus: "Focus",
+  auto_focus: "Auto Focus",
   pan_x: "X Position",
   pan_y: "Y Position",
   view_roll: "Rotation",
@@ -103,12 +105,14 @@ export function overlayKeyframe(photo: Photo, moment: number): Photo {
   const framing = { ...framingDefaults(photo) };
   for (const field of FRAMING_FIELDS) {
     const value = resolve(field.mode, framing[field.name], framingEvents(keyframes, field.name), moment, times);
-    framing[field.name] = typeof value === "number" ? value : Number(value);
+    if (field.mode === "number") framing[field.name] = Number(value);
+    else if (typeof value === "boolean") framing[field.name] = value;
   }
   return {
     ...photo,
     zoom: Number(framing.zoom),
     focus: Number(framing.focus),
+    auto_focus: framing.auto_focus === true,
     pan_x: Number(framing.pan_x),
     pan_y: Number(framing.pan_y),
     view_roll: Number(framing.view_roll),
@@ -119,7 +123,7 @@ export function overlayKeyframe(photo: Photo, moment: number): Photo {
   };
 }
 
-export function writeFraming(keyframes: Keyframe[], moment: number, patch: Record<string, number>): Keyframe[] {
+export function writeFraming(keyframes: Keyframe[], moment: number, patch: Record<string, number | boolean>): Keyframe[] {
   return writeFields(keyframes, moment, (row) => {
     row.framing = { ...row.framing, ...patch };
   });
@@ -391,10 +395,11 @@ function layerValue(layer: Layer, name: string): number | string | boolean {
   return "";
 }
 
-function framingDefaults(photo: Photo): Record<string, number> {
+function framingDefaults(photo: Photo): Record<string, number | boolean> {
   return {
     zoom: photo.zoom,
     focus: photo.focus,
+    auto_focus: photo.auto_focus === true,
     pan_x: photo.pan_x,
     pan_y: photo.pan_y,
     view_roll: photo.view_roll ?? 0,

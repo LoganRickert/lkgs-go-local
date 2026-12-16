@@ -131,8 +131,28 @@ def test_a_tiny_frame_stays_on_x264(monkeypatch):
 
 
 def test_video_settings_default_to_2k_and_accept_4k():
+    from app.models import Setting
+
     app = create_app()
     client = TestClient(app)
+    session = app.state.session_factory()
+    # An earlier test can save these. Clearing them shows the defaults again.
+    defaults = (
+        "video_preset",
+        "video_crf",
+        "video_fps",
+        "default_video_depth",
+        "default_depth_ease",
+        "default_video_depth_ease",
+        "default_unique_on_device",
+        "video_storage_bytes",
+    )
+    for key in defaults:
+        row = session.get(Setting, key)
+        if row is not None:
+            session.delete(row)
+    session.commit()
+    session.close()
     settings = client.get("/api/settings")
     assert settings.status_code == 200, settings.text
     body = settings.json()

@@ -70,6 +70,7 @@ export type Photo = {
   pan_y: number;
   zoom: number;
   focus: number;
+  auto_focus: boolean;
   brightness: number;
   contrast: number;
   saturation: number;
@@ -82,6 +83,7 @@ export type Photo = {
   stereo_pack: "" | "lr" | "tb";
   stereo_eye: "" | "lr" | "rl";
   depth_source: "" | "raft" | "defom";
+  depth_model: "" | DepthModel;
   depth_interpolate: boolean;
   depth_stride: number;
   suggested_depth_scale: number;
@@ -189,6 +191,16 @@ export type Job = {
   total_bytes?: number | null;
 };
 
+export type DepthModel = "small" | "base" | "large" | "godepth_v2" | "godepth_v2m";
+
+export const DEPTH_MODELS: { value: DepthModel; label: string }[] = [
+  { value: "small", label: "Depth Anything V2 Small" },
+  { value: "base", label: "Depth Anything V2 Base" },
+  { value: "large", label: "Depth Anything V2 Large" },
+  { value: "godepth_v2", label: "GoDepthV2" },
+  { value: "godepth_v2m", label: "GoDepthV2m" },
+];
+
 export type Settings = {
   output_preset: "4k" | "3k" | "2k" | "1k";
   image_format: "jpg" | "png";
@@ -196,7 +208,8 @@ export type Settings = {
   discovery_interval_seconds: number;
   advertise_host: string;
   upload_max_bytes: number;
-  depth_model: "small" | "base" | "large";
+  depth_model: DepthModel;
+  video_depth_model: DepthModel;
   default_depth: number;
   default_video_depth: number;
   default_depth_ease: number;

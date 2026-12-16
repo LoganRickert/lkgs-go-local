@@ -16,6 +16,7 @@ class SettingsIn(BaseModel):
     advertise_host: str | None = None
     upload_max_bytes: int | None = None
     depth_model: str | None = None
+    video_depth_model: str | None = None
     default_depth: float | None = None
     default_video_depth: float | None = None
     default_depth_ease: float | None = None
