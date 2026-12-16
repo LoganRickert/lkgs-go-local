@@ -29,10 +29,10 @@ if [[ "$mode" == "gpu" ]]; then
   .venv/bin/pip install --upgrade "torch==2.11.0" "torchvision==0.26.0" --index-url "$index" --extra-index-url https://pypi.org/simple
   constraint="$(mktemp)"
   printf 'torch==2.11.0\ntorchvision==0.26.0\n' > "$constraint"
-  .venv/bin/pip install -e "server[dev,depth]" -c "$constraint"
+  .venv/bin/pip install -e "server[dev,depth,fast]" -c "$constraint"
   rm -f "$constraint"
 else
   .venv/bin/pip install --upgrade torch torchvision --index-url "$index" --extra-index-url https://pypi.org/simple
-  .venv/bin/pip install -e "server[dev,depth]"
+  .venv/bin/pip install -e "server[dev,depth,fast]"
 fi
-.venv/bin/python -c 'import torch; print(torch.__version__, "cuda", torch.version.cuda, "available", torch.cuda.is_available())'
+.venv/bin/python -c 'import torch, numba, moderngl, Cython; print(torch.__version__, "cuda", torch.version.cuda, "available", torch.cuda.is_available())'

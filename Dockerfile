@@ -20,6 +20,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     && apt-get install -y --no-install-recommends \
         fontconfig \
         fonts-dejavu-core \
+        gcc \
+        libc6-dev \
+        libegl1 \
+        libgl1 \
         libglib2.0-0 \
         libgomp1 \
     && fc-cache -f
@@ -48,11 +52,13 @@ ENTRYPOINT ["/entrypoint.sh"]
 
 FROM app AS runtime
 USER root
-# Torch 2.15 is published for CPU only. Install it before the depth extra so pip leaves this wheel in place.
+# Torch 2.15 is published for CPU only. Install it before the extras so pip leaves this wheel in place.
+# depth is the model stack. fast is Numba, ModernGL, and Cython.
 RUN --mount=type=cache,target=/root/.cache/pip \
     /opt/venv/bin/pip install "torch>=2.15.0" "torchvision>=0.29.0" --index-url https://download.pytorch.org/whl/cpu \
-    && /opt/venv/bin/pip install "/app/server[depth]" \
-    && /opt/venv/bin/python -c "import torch; assert torch.version.cuda is None, torch.__version__"
+    && /opt/venv/bin/pip install "/app/server[depth,fast]" \
+    && /opt/venv/bin/python -c "import torch; assert torch.version.cuda is None, torch.__version__" \
+    && /opt/venv/bin/python -c "import numba, moderngl, Cython"
 USER lkgs
 
 FROM runtime AS ffmpeg
@@ -75,9 +81,10 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     && /opt/venv/bin/pip install "torch==2.11.0" "torchvision==0.26.0" \
         --index-url https://download.pytorch.org/whl/cu128 \
         --extra-index-url https://pypi.org/simple \
-    && /opt/venv/bin/pip install "/app/server[depth]" -c /tmp/gpu-torch.txt \
+    && /opt/venv/bin/pip install "/app/server[depth,fast]" -c /tmp/gpu-torch.txt \
     && rm /tmp/gpu-torch.txt \
-    && /opt/venv/bin/python -c "import torch; from torchvision.ops import nms; assert torch.version.cuda, torch.__version__"
+    && /opt/venv/bin/python -c "import torch; from torchvision.ops import nms; assert torch.version.cuda, torch.__version__" \
+    && /opt/venv/bin/python -c "import numba, moderngl, Cython"
 ENV LKGS_GPU=1 \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
 USER lkgs

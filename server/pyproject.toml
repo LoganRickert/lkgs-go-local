@@ -34,6 +34,7 @@ depth = [
 fast = [
   "numba>=0.59",
   "moderngl>=5.8",
+  "cython>=3.0",
 ]
 dev = [
   "pytest>=9.2.0",
